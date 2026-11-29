@@ -465,6 +465,10 @@ enum RemoteWebPolicy {
         guard url.scheme == "blob", let nested = URL(string: String(url.absoluteString.dropFirst(5))) else { return false }
         return sameOrigin(nested, endpoint: endpoint)
     }
+    static func inlineDocument(_ url: URL, endpoint: URL, mainFrameSource: URL?, targetsSubframe: Bool) -> Bool {
+        guard targetsSubframe, url.absoluteString == "about:srcdoc", let mainFrameSource else { return false }
+        return sameOrigin(mainFrameSource, endpoint: endpoint)
+    }
     static func external(_ url: URL) -> Bool {
         guard url.user == nil, url.password == nil,
               ["https", "http", "mailto", "tel", "tencent", "mqqapi"].contains(url.scheme?.lowercased() ?? "") else { return false }

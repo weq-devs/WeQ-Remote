@@ -542,6 +542,14 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
             return
         }
+        if RemoteWebPolicy.inlineDocument(
+            url, endpoint: endpoint,
+            mainFrameSource: navigationAction.sourceFrame.isMainFrame ? navigationAction.sourceFrame.request.url : nil,
+            targetsSubframe: navigationAction.targetFrame?.isMainFrame == false
+        ) {
+            decisionHandler(.allow)
+            return
+        }
         decisionHandler(.cancel)
         if navigationAction.navigationType == .linkActivated || navigationAction.targetFrame == nil {
             openExternal(url)

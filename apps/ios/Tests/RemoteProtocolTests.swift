@@ -54,6 +54,19 @@ final class RemoteProtocolTests: XCTestCase {
         XCTAssertTrue(RemoteWebPolicy.sameOrigin(URL(string: "https://example.com:443/path")!, endpoint: URL(string: "https://example.com")!))
     }
 
+    func testInlineDocumentCanOnlyLoadInASubframeFromTheWeQMainPage() {
+        let endpoint = URL(string: "http://127.0.0.1:7691")!
+        let workspace = endpoint.appendingPathComponent("workspace")
+        let inline = URL(string: "about:srcdoc")!
+        XCTAssertTrue(RemoteWebPolicy.inlineDocument(inline, endpoint: endpoint, mainFrameSource: workspace, targetsSubframe: true))
+        XCTAssertFalse(RemoteWebPolicy.inlineDocument(inline, endpoint: endpoint, mainFrameSource: workspace, targetsSubframe: false))
+        XCTAssertFalse(RemoteWebPolicy.inlineDocument(inline, endpoint: endpoint, mainFrameSource: nil, targetsSubframe: true))
+        XCTAssertFalse(RemoteWebPolicy.inlineDocument(inline, endpoint: endpoint, mainFrameSource: URL(string: "http://127.0.0.1:7692"), targetsSubframe: true))
+        for value in ["about:blank", "about:srcdoc?other", "data:text/html,test", "https://example.com/mail"] {
+            XCTAssertFalse(RemoteWebPolicy.inlineDocument(URL(string: value)!, endpoint: endpoint, mainFrameSource: workspace, targetsSubframe: true))
+        }
+    }
+
     func testExternalWebLinksDoNotAllowExecutableSchemesOrCredentials() {
         for value in ["https://example.com", "mailto:test@example.com", "mqqapi://example"] {
             XCTAssertTrue(RemoteWebPolicy.external(URL(string: value)!))
