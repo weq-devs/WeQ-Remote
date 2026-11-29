@@ -260,14 +260,23 @@ func TestMultiRouteProbeAndReconnect(t *testing.T) {
 	lan, tail := "https://192.168.1.8:7691", "http://100.64.0.10:7691"
 	down := map[string]bool{lan: true}
 	var requests []string
-	var requestsMu sync.Mutex
+	var fixtureMu sync.Mutex
 	deny := false
+	requestCount := func() int {
+		fixtureMu.Lock()
+		defer fixtureMu.Unlock()
+		return len(requests)
+	}
 	routes := &remoteRoutes{endpoints: []string{lan, tail}, clients: make(map[string]*Client)}
 	routes.open = func(_ context.Context, endpoint string) (*Client, error) {
 		client := &Client{ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			requestsMu.Lock()
+			fixtureMu.Lock()
+			defer fixtureMu.Unlock()
+			// 败选探测可能还在收尾；已取消的探测不应计入下一次请求。
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
 			requests = append(requests, req.Method+" "+endpoint+req.URL.Path)
-			requestsMu.Unlock()
 			if down[endpoint] {
 				return nil, errors.New("offline")
 			}
@@ -297,18 +306,22 @@ func TestMultiRouteProbeAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	posts := 0
+	fixtureMu.Lock()
 	for _, request := range requests {
 		if strings.HasPrefix(request, "POST ") {
 			posts++
 		}
 	}
+	fixtureMu.Unlock()
 	if posts != 1 {
 		t.Fatal("pairing invitation was submitted more than once")
 	}
 	if _, err := routes.request(lan, "/v1/status", "GET", strings.Repeat("a", 64), ""); err != nil || !client.HasWeb() {
 		t.Fatal("same-route foreground verification discarded the Web proxy", err)
 	}
+	fixtureMu.Lock()
 	down[lan], down[tail] = false, true
+	fixtureMu.Unlock()
 	if _, err := routes.request(lan, "/v1/status", "GET", strings.Repeat("a", 64), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -318,21 +331,25 @@ func TestMultiRouteProbeAndReconnect(t *testing.T) {
 	if client.HasWeb() {
 		t.Fatal("route change must report that the old Web proxy needs replacing")
 	}
+	fixtureMu.Lock()
 	deny = true
-	before := len(requests)
+	fixtureMu.Unlock()
+	before := requestCount()
 	raw, err := routes.request(lan, "/v1/status", "GET", strings.Repeat("a", 64), "")
 	var response struct {
 		Status int `json:"status"`
 	}
-	if err != nil || json.Unmarshal([]byte(raw), &response) != nil || response.Status != 401 || len(requests) != before+1 {
+	if err != nil || json.Unmarshal([]byte(raw), &response) != nil || response.Status != 401 || requestCount() != before+1 {
 		t.Fatal("authorization failure must not trigger route fallback")
 	}
+	fixtureMu.Lock()
 	down[lan] = true
-	before = len(requests)
+	fixtureMu.Unlock()
+	before = requestCount()
 	if _, err := routes.request(lan, "/v1/pair", "POST", "", `{}`); err == nil {
 		t.Fatal("offline pairing unexpectedly succeeded")
 	}
-	if len(requests) != before+1 {
+	if requestCount() != before+1 {
 		t.Fatal("POST was retried after an ambiguous network failure")
 	}
 }

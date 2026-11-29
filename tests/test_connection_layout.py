@@ -77,7 +77,7 @@ class ConnectionLayoutTests(unittest.TestCase):
         self.assertIn('updatingConnection = true; verify()', update)
         self.assertNotIn('claim(link)', update)
         self.assertNotIn('ConnectionStore.delete', update)
-        self.assertIn('if (isConnecting()) { reconnectPaused = true; stopNetwork(true); }', android)
+        self.assertIn('if (isConnecting()) { reconnectPaused = true; disconnectNetwork(); }', android)
         self.assertIn('else retryComputer()', android)
 
     @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), '需要 JDK')

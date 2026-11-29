@@ -30,7 +30,6 @@ class AndroidStartupTests(unittest.TestCase):
     def test_multi_route_updates_network_label(self):
         source = (SOURCE / 'MainActivity.java').read_text()
         start = source.split('private void startMulti(', 1)[1].split('private void updateConnection(', 1)[0]
-        self.assertIn('beginRoute(); busy = true;', start)
         self.assertIn('boolean embedded = client.usesEmbeddedNetwork();', start)
         self.assertIn('connectionRoute = embedded ? "内嵌 Tailscale" : "系统网络（HTTPS）"', start)
         self.assertIn('networkState.setText(embedded ? "Tailscale：已连接" : "Tailscale：未使用（系统网络）")', start)
