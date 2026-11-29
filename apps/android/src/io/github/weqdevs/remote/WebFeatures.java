@@ -440,7 +440,11 @@ final class WebFeatures extends WebChromeClient {
                     output.write(buffer, 0, count);
                 }
             }
-            activity.runOnUiThread(() -> message("文件已保存"));
+            activity.runOnUiThread(() -> {
+                if (closed) return;
+                message("文件已保存");
+                reportTaskDownload(url);
+            });
         } catch (Exception error) {
             try { android.provider.DocumentsContract.deleteDocument(activity.getContentResolver(), destination); } catch (Exception ignored) { }
             activity.runOnUiThread(() -> { if (!closed) message("文件未保存，请重试下载"); });
@@ -451,6 +455,14 @@ final class WebFeatures extends WebChromeClient {
             saving = false;
         }
     }
+    private void reportTaskDownload(String url) {
+        if (!WebAccess.sameOrigin(origin, url) || !WebAccess.sameOrigin(origin, view.getUrl())) return;
+        String id = Uri.parse(url).getQueryParameter("weqTaskDownload");
+        if (id == null || !id.matches("[0-9a-f-]{36}")) return;
+        String value = org.json.JSONObject.quote(id);
+        view.evaluateJavascript("window.dispatchEvent(new CustomEvent('weq-remote-task-download-saved',{detail:" + value + "}))", null);
+    }
+
     boolean navigate(Uri uri) {
         String value = uri.toString();
         if (WebAccess.sameOrigin(origin, value)) return false;

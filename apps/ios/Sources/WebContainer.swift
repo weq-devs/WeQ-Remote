@@ -269,7 +269,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     var onNetworkPreference: ((String) -> Void)?
     private let fingerprint: String?
     private var themeAccent: String
-    private var downloads: [ObjectIdentifier: (WKDownload, URL)] = [:]
+    private var downloads: [ObjectIdentifier: (WKDownload, URL, UUID?)] = [:]
     private var closed = false
     private var startupTimeout: Task<Void, Never>?
     private var startupFinished = false
@@ -687,23 +687,35 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             let name = (suggestedFilename as NSString).lastPathComponent
             let target = directory.appendingPathComponent(name.isEmpty || name == "." || name == ".." ? "download" : name)
-            downloads[ObjectIdentifier(download)] = (download, target)
+            let task = response.url.flatMap { url -> UUID? in
+                guard sameOrigin(url), let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                      let id = components.queryItems?.first(where: { $0.name == "weqTaskDownload" })?.value else { return nil }
+                return UUID(uuidString: id)
+            }
+            downloads[ObjectIdentifier(download)] = (download, target, task)
             completionHandler(target)
         } catch { completionHandler(nil); showDownloadError() }
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        guard let (_, file) = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        shareFile(file)
+        guard let (_, file, task) = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        shareFile(file, task: task)
     }
 
-    private func shareFile(_ file: URL) {
+    private func shareFile(_ file: URL, task: UUID? = nil) {
         guard !closed, var presenter = view.window?.rootViewController else { removeDownload(file); return }
         while let presented = presenter.presentedViewController { presenter = presented }
         let share = UIActivityViewController(activityItems: [file], applicationActivities: nil)
         share.popoverPresentationController?.sourceView = view
         share.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
-        share.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        share.completionWithItemsHandler = { [weak self] activity, completed, _, error in
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+            guard let self, !self.closed, let task, completed, error == nil,
+                  activity == .saveToCameraRoll || activity?.rawValue.hasSuffix(".SaveToFiles") == true,
+                  let url = self.view.url, self.sameOrigin(url) else { return }
+            let id = task.uuidString.lowercased()
+            self.view.evaluateJavaScript("window.dispatchEvent(new CustomEvent('weq-remote-task-download-saved',{detail:'\(id)'}))", completionHandler: nil)
+        }
         presenter.present(share, animated: true)
     }
 
@@ -734,7 +746,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        if let (_, file) = downloads.removeValue(forKey: ObjectIdentifier(download)) { removeDownload(file) }
+        if let (_, file, _) = downloads.removeValue(forKey: ObjectIdentifier(download)) { removeDownload(file) }
         if !closed { showDownloadError() }
     }
 
@@ -760,7 +772,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         qqImages = nil
         startupTimeout?.cancel()
         startupTimeout = nil
-        for (_, (download, file)) in downloads { download.cancel { _ in }; removeDownload(file) }
+        for (_, (download, file, _)) in downloads { download.cancel { _ in }; removeDownload(file) }
         downloads.removeAll()
         view.stopLoading()
         // 关闭时允许清空页面，避免来源限制拦住 about:blank，残留旧会话画面。
