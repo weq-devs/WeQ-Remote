@@ -65,6 +65,10 @@ final class RemoteModel: ObservableObject {
     private var api: RemoteAPI?
     private var credential: DeviceCredential?
     private var polling: Task<Void, Never>?
+    private var submittingPairing = false
+    private var pendingClaim: PairClaim?
+    private var pairingSuspended = false
+    var pairingInProgress: Bool { submittingPairing || pendingClaim != nil }
     private var revision = 0
     private var fingerprint: String?
     private var endpoints: [URL]?
@@ -317,8 +321,13 @@ final class RemoteModel: ObservableObject {
         healthDeadline?.cancel()
         healthDeadline = nil
         health.suspend()
+        pairingSuspended = true
+        if pendingClaim != nil {
+            polling?.cancel()
+            polling = nil
+        }
         // 已配对的网页与节点留在内存；前台恢复只验证，不重建页面。
-        guard webSession == nil else { return }
+        guard webSession == nil, !pairingInProgress else { return }
         let wasPaused = reconnectPaused
         let previousFailure = failure
         disconnect()
@@ -326,6 +335,11 @@ final class RemoteModel: ObservableObject {
             failure = previousFailure
         }
         if !wasPaused { resumeReconnect() }
+    }
+
+    func resumePairing() {
+        pairingSuspended = false
+        startApprovalPolling()
     }
 
     func preparePairing() {
@@ -582,6 +596,7 @@ final class RemoteModel: ObservableObject {
     var testMode: Bool { testEndpoint != nil }
 
     func pair() async {
+        guard !pairingInProgress else { return }
         if rememberedComputer {
             await updateConnection()
             return
@@ -590,8 +605,9 @@ final class RemoteModel: ObservableObject {
         guard !busy, polling == nil else { return }
         failure = nil
         busy = true
+        submittingPairing = true
         let generation = revision
-        defer { if generation == revision { busy = false } }
+        defer { if generation == revision { submittingPairing = false; busy = false } }
         do {
             let invitation = try PairingInvitation(invitationText)
             invitationText = ""
@@ -610,15 +626,15 @@ final class RemoteModel: ObservableObject {
             let session = newAPI.session
             let token = try DeviceCredential()
             let claim: PairClaim
+            let requestedAt = Date().timeIntervalSince1970 * 1000
             do {
                 claim = try await newAPI.request("v1/pair", method: "POST", body: [
                     "invitation": invitation.secret, "name": "WeQ Remote iOS", "tokenHash": token.hash, "scope": "web:access",
                 ])
             } catch { session.invalidateAndCancel(); throw error }
-            guard generation == revision else { session.invalidateAndCancel(); return }
+            guard generation == revision, !Task.isCancelled else { session.invalidateAndCancel(); return }
             guard claim.code.count == 6, claim.code.allSatisfy(\.isNumber),
-                  claim.expiresAt > Date().timeIntervalSince1970 * 1000,
-                  claim.expiresAt <= (Date().timeIntervalSince1970 + 180) * 1000 else {
+                  claim.expiresAt > requestedAt, claim.expiresAt <= requestedAt + 180_000 else {
                 session.invalidateAndCancel()
                 throw RemoteError.response
             }
@@ -635,7 +651,8 @@ final class RemoteModel: ObservableObject {
             latency = nil
             checkedAt = nil
             message = "等待电脑确认"
-            polling = Task { [weak self] in await self?.waitForApproval(claim, generation: generation) }
+            pendingClaim = claim
+            startApprovalPolling()
         } catch is CancellationError {} catch {
             if generation == revision { failure = .init(kind: .pairing, detail: error.localizedDescription) }
         }
@@ -683,15 +700,21 @@ final class RemoteModel: ObservableObject {
         }
     }
 
+    private func startApprovalPolling() {
+        guard !pairingSuspended, polling == nil, let claim = pendingClaim else { return }
+        let generation = revision
+        polling = Task { [weak self] in await self?.waitForApproval(claim, generation: generation) }
+    }
+
     private func waitForApproval(_ claim: PairClaim, generation: Int) async {
-        defer { if generation == revision { polling = nil } }
+        defer { if generation == revision, !Task.isCancelled { polling = nil } }
         do {
             _ = try await waitForRemoteApproval(claim, recover: {
-                guard generation == self.revision else { throw CancellationError() }
+                guard generation == self.revision, !Task.isCancelled else { throw CancellationError() }
                 guard let endpoints = self.endpoints else { return }
                 // 未批准的设备不能请求 status；仅用 hello 找到可达路径。
                 let replacement = try await self.selectConnection(endpoints, pin: self.routeFingerprint, probe: .hello)
-                guard generation == self.revision else { replacement.api.session.invalidateAndCancel(); throw CancellationError() }
+                guard generation == self.revision, !Task.isCancelled else { replacement.api.session.invalidateAndCancel(); throw CancellationError() }
                 self.api?.session.invalidateAndCancel()
                 self.api = replacement.api
                 self.fingerprint = replacement.api.endpoint.scheme == "https" ? self.routeFingerprint : nil
@@ -700,15 +723,16 @@ final class RemoteModel: ObservableObject {
                 guard generation == self.revision, let api = self.api, let credential = self.credential else { throw CancellationError() }
                 return try await api.request("v1/pair/\(claim.id.uuidString.lowercased())", token: credential.token, timeout: 3)
             })
-            guard generation == revision, let api, let credential else { return }
+            guard generation == revision, !Task.isCancelled, let api, let credential else { return }
             if !testMode && (EmbeddedNetwork.integrationControl == nil || ProcessInfo.processInfo.arguments.contains("--remote-keep-credential")) { try SavedConnection(endpoint: api.endpoint, token: credential.token, fingerprint: fingerprint, endpoints: endpoints, routeFingerprint: routeFingerprint).save() }
             paired = true
             rememberedComputer = !testMode
             reconnectPaused = false
+            pendingClaim = nil
             code = nil
             await refresh()
         } catch is CancellationError {} catch {
-            if generation == revision {
+            if generation == revision, !Task.isCancelled {
                 disconnect()
                 failure = .init(kind: .pairing, detail: error.localizedDescription)
             }
@@ -915,6 +939,8 @@ final class RemoteModel: ObservableObject {
         network.closeWeb()
         webSession = nil
         revision += 1
+        submittingPairing = false
+        pendingClaim = nil
         polling?.cancel()
         polling = nil
         api?.session.invalidateAndCancel()

@@ -246,6 +246,27 @@ final class RemoteProtocolTests: XCTestCase {
     }
 
     @MainActor
+    func testResumedApprovalChecksOnceAfterDeadline() async throws {
+        let claim = PairClaim(id: UUID(), code: "123456", expiresAt: 10_000)
+        var reads = 0
+        let approval = try await waitForRemoteApproval(claim, now: { 11_000 }, pause: {
+            XCTFail("already expired; must not start another poll")
+        }, recover: {}, read: {
+            reads += 1
+            return PairApproval(id: claim.id, approved: true, scope: "web:access")
+        })
+        XCTAssertTrue(approval.approved)
+        XCTAssertEqual(reads, 1)
+
+        do {
+            _ = try await waitForRemoteApproval(claim, now: { 11_000 }, pause: {
+                XCTFail("already expired; must not start another poll")
+            }, recover: {}, read: { throw RemoteError.unauthorized })
+            XCTFail("expired and unapproved claim accepted")
+        } catch RemoteError.expired {}
+    }
+
+    @MainActor
     func testApprovalStopsOnExpiryRejectionAndCancellation() async throws {
         let claim = PairClaim(id: UUID(), code: "123456", expiresAt: 2)
         var clock = 0.0, reads = 0

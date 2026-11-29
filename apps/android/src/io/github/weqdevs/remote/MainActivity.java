@@ -52,6 +52,7 @@ public final class MainActivity extends Activity {
     private volatile int generation;
     private volatile Future<?> closing;
     private boolean enabled, online, busy, paired, visible;
+    private boolean pairingInProgress, approvalInFlight;
     private String loginURL, endpoint, token, claimID;
     private String fingerprint;
     private String connectionRoutes;
@@ -282,6 +283,12 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (pairingInProgress) {
+            if (claimID != null) pollApproval();
+            else if (paired) finishPairing();
+            else if (enrolling != null && node != null) refreshNetwork();
+            return;
+        }
         if (!BuildConfig.TESTING && invitation.length() > 0) { main.post(this::pair); return; }
         if (node == null && !busy && !restoreComputer() && enabled) startNetwork();
     }
@@ -294,7 +301,9 @@ public final class MainActivity extends Activity {
         if (connectivity != null && pathMonitor != null) { connectivity.unregisterNetworkCallback(pathMonitor); unregisterReceiver(dataSaverReceiver); }
         pathMonitor = null;
         main.removeCallbacks(reconnectPoll);
-        if (webView == null) {
+        main.removeCallbacks(approvalPoll);
+        main.removeCallbacks(networkPoll);
+        if (webView == null && !pairingInProgress) {
             HomeFailure previousFailure = failure;
             stopNetwork(false);
             if (previousFailure != null && (previousFailure.kind.retriesWeb() || previousFailure.kind == FailureKind.AUTHORIZATION)) {
@@ -1071,12 +1080,12 @@ public final class MainActivity extends Activity {
                 if (pendingClose != null) pendingClose.get();
                 go.Seq.setContext(getApplicationContext());
                 Androidnet.setInterfaces(interfaceSnapshot());
-                if (revision != generation || !visible) return;
+                if (revision != generation) return;
                 String base = new java.io.File(getNoBackupFilesDir(), testControl == null ? "tailnet" : "tailnet-integration").getAbsolutePath();
                 String directory = authKey != null ? Androidnet.authStateDir(base, authKey) : networkDirectory != null ? networkDirectory : base;
                 Client client = testControl != null ? Androidnet.newTestClient(directory, testControl) : authKey != null ? Androidnet.newEnrolledClient(directory, authKey) : Androidnet.newClient(directory);
                 main.post(() -> {
-                    if (revision != generation || !visible || hasWebFailure()) { closeClient(client); return; }
+                    if (revision != generation || (!visible && !pairingInProgress) || hasWebFailure()) { closeClient(client); return; }
                     networkDirectory = directory; node = client; busy = false; refreshNetwork();
                 });
             } catch (Exception e) { main.post(() -> { if (revision == generation) {
@@ -1118,7 +1127,10 @@ public final class MainActivity extends Activity {
                         busy = true;
                     }
                     render();
-                    if (!online && loginURL == null) main.postDelayed(networkPoll, 1500);
+                    if (!online && loginURL == null && visible) {
+                        main.removeCallbacks(networkPoll);
+                        main.postDelayed(networkPoll, 1500);
+                    }
                 });
             } catch (Exception e) { main.post(() -> { if (revision == generation) fail(revision, "网络状态读取失败，请重新连接"); }); }
         });
@@ -1160,11 +1172,12 @@ public final class MainActivity extends Activity {
         receiveThemeAccent(null);
         closeWeb();
         generation++;
+        pairingInProgress = false; approvalInFlight = false;
         main.removeCallbacks(approvalPoll); endpoint = null; token = null; fingerprint = null; connectionRoutes = null; claimID = null; paired = false; restoring = false; updatingConnection = false;
         computerVerified = false; failure = null; busy = false;
     }
     private void pair() {
-        if (busy) return;
+        if (busy || pairingInProgress) return;
         try {
             Invitation link = Invitation.parse(invitation.getText().toString());
             reconnectPaused = false;
@@ -1173,11 +1186,11 @@ public final class MainActivity extends Activity {
                 if (link.authKey != null && testControl != null) throw new Exception("测试网络不接受正式入网密钥");
                 startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint, link.authKey, "", () -> claim(link)); return;
             }
-            if (link.fingerprint != null) { startDirect(link.endpoint, link.fingerprint, () -> claim(link)); return; }
+            if (link.fingerprint != null) { startDirect(link.endpoint, link.fingerprint, true, () -> claim(link)); return; }
             if (link.authKey != null) {
                 if (testControl != null) throw new Exception("测试网络不接受正式入网密钥");
                         if (!visible || link.expiresAt <= System.currentTimeMillis()) { invitation.setText(""); showFailure(FailureKind.PAIRING, "邀请已过期，请重新生成。"); return; }
-                        stopNetwork(true); enabled = true; enrolling = link; enrollmentDeadline = SystemClock.elapsedRealtime() + 45000;
+                        stopNetwork(true); pairingInProgress = true; enabled = true; enrolling = link; enrollmentDeadline = SystemClock.elapsedRealtime() + 45000;
                         startNetwork(link.authKey);
                 return;
             }
@@ -1193,20 +1206,20 @@ public final class MainActivity extends Activity {
         generation++;
     }
 
-    private void startDirect(String address, String pin, Runnable next) {
-        beginRoute(); busy = true; final int revision = generation; render();
+    private void startDirect(String address, String pin, boolean pairing, Runnable next) {
+        beginRoute(); pairingInProgress = pairing; busy = true; final int revision = generation; render();
         worker.execute(() -> {
             try {
                 Client client = Androidnet.newDirectClient(address, pin);
                 main.post(() -> {
-                    if (revision != generation || hasWebFailure() || (!visible && webGateway == null)) { closeClient(client); return; }
+                    if (revision != generation || hasWebFailure() || !canUseRoute()) { closeClient(client); return; }
                     node = client; fingerprint = pin; online = true; busy = false; connectionRoute = "系统网络（HTTPS）"; next.run();
                 });
             } catch (Exception e) { fail(revision, "无法创建连接，请重试。", FailureKind.CONNECTION); }
         });
     }
     private void startMulti(String routes, String pin, String authKey, String token, Runnable next) {
-        beginRoute(); busy = true; final int revision = generation; render();
+        beginRoute(); pairingInProgress = token.isEmpty(); busy = true; final int revision = generation; render();
         worker.execute(() -> {
             try {
                 Future<?> pendingClose = closing;
@@ -1215,17 +1228,17 @@ public final class MainActivity extends Activity {
                 Androidnet.setInterfaces(interfaceSnapshot());
                 String base = new java.io.File(getNoBackupFilesDir(), "tailnet").getAbsolutePath();
                 String directory = authKey != null ? Androidnet.authStateDir(base, authKey) : networkDirectory != null ? networkDirectory : base;
-                if (revision != generation || !visible) return;
+                if (revision != generation) return;
                 Client client = Androidnet.newPendingMultiClient(directory, routes, pin, authKey == null ? "" : authKey, token);
                 main.post(() -> {
-                    if (revision != generation || hasWebFailure() || (!visible && webGateway == null)) { closeClient(client); return; }
+                    if (revision != generation || hasWebFailure() || !canUseRoute()) { closeClient(client); return; }
                     node = client;
                     worker.execute(() -> {
                         try {
                             client.connectRoutes();
                             boolean embedded = client.usesEmbeddedNetwork();
                             main.post(() -> {
-                                if (revision != generation || hasWebFailure() || (!visible && webGateway == null)) return;
+                                if (revision != generation || hasWebFailure() || !canUseRoute()) return;
                                 if (embedded) {
                                     networkDirectory = directory;
                                     if (authKey != null) getPreferences(MODE_PRIVATE).edit().putString("networkState", new java.io.File(directory).getName()).apply();
@@ -1240,6 +1253,7 @@ public final class MainActivity extends Activity {
             } catch (Exception e) { failRoute(revision, e); }
         });
     }
+    private boolean canUseRoute() { return visible || webGateway != null || pairingInProgress; }
     private void updateConnection(Invitation link) throws Exception {
         JSONObject saved = ConnectionStore.load(this);
         if (saved == null) throw new Exception("无法读取保存的电脑凭据");
@@ -1251,7 +1265,7 @@ public final class MainActivity extends Activity {
         };
         Runnable connect = () -> {
             if (link.multiRoute) startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint, null, credential, resume);
-            else if (link.fingerprint != null) startDirect(link.endpoint, link.fingerprint, resume);
+            else if (link.fingerprint != null) startDirect(link.endpoint, link.fingerprint, false, resume);
             else resume.run();
             updatingConnection = true;
         };
@@ -1325,7 +1339,7 @@ public final class MainActivity extends Activity {
                 if (routes.length() == 0 || !address.equals(routes.getString(0))) throw new Exception("电脑地址无效");
                 startMulti(routes.toString(), pin, null, credential, resume);
             }
-            else if (!pin.isEmpty()) startDirect(address, pin, resume);
+            else if (!pin.isEmpty()) startDirect(address, pin, false, resume);
             else { endpoint = address; token = credential; paired = true; restoring = true; enabled = true; startNetwork(); }
             return true;
         } catch (Exception e) {
@@ -1335,18 +1349,23 @@ public final class MainActivity extends Activity {
         }
     }
     private void claim(Invitation link) {
-        if (!online || node == null) { showFailure(FailureKind.PAIRING, "此邀请不含入网密钥，请先连接电脑所在的网络。"); return; }
+        if (!online || node == null) {
+            pairingInProgress = false;
+            showFailure(FailureKind.PAIRING, "此邀请不含入网密钥，请先连接电脑所在的网络。");
+            return;
+        }
         try {
             endpoint = link.endpoint; token = Invitation.credential();
             invitation.setText("");
             JSONObject body = new JSONObject().put("invitation", link.secret).put("name", "WeQ Remote Android").put("tokenHash", Invitation.hash(token)).put("scope", "web:access");
-            busy = true; failure = null; render();
+            pairingInProgress = true; busy = true; failure = null; render();
             final Client client = node; final int revision = generation; final String address = endpoint;
             worker.execute(() -> {
                 try {
+                    long requestedAt = System.currentTimeMillis();
                     JSONObject response = response(client.request(address, "/v1/pair", "POST", "", body.toString()));
                     String id = response.getString("id"), code = response.getString("code"); long expiry = response.getLong("expiresAt");
-                    if (!id.matches("[a-f0-9-]{36}") || !code.matches("[0-9]{6}") || expiry <= System.currentTimeMillis() || expiry > System.currentTimeMillis() + 180000) throw new Exception("电脑返回了不兼容的数据");
+                    if (!id.matches("[a-f0-9-]{36}") || !code.matches("[0-9]{6}") || expiry <= requestedAt || expiry > requestedAt + 180000) throw new Exception("电脑返回了不兼容的数据");
                     main.post(() -> {
                         if (revision != generation) return;
                         claimID = id; expiresAt = expiry; busy = false; invitation.setText(""); invitation.clearFocus();
@@ -1355,22 +1374,64 @@ public final class MainActivity extends Activity {
                     });
                 } catch (Exception e) { fail(revision, e.getMessage()); }
             });
-        } catch (Exception e) { showFailure(FailureKind.PAIRING, "请重试配对。"); }
+        } catch (Exception e) { fail(generation, "请重试配对。"); }
     }
     private void pollApproval() {
-        if (claimID == null || node == null || paired) return;
-        if (System.currentTimeMillis() >= expiresAt) { clearComputer(); showFailure(FailureKind.PAIRING, "配对确认已超时，请重新生成邀请。"); return; }
+        if (!visible || claimID == null || node == null || approvalInFlight) return;
+        // 回前台也要查询已经到期的申请，电脑可能在到期前保存了批准。
+        main.removeCallbacks(approvalPoll);
+        approvalInFlight = true;
         final Client client = node; final int revision = generation; final String id = claimID, address = endpoint, credential = token;
         worker.execute(() -> {
+            final String raw;
             try {
-                JSONObject approval = response(client.request(address, "/v1/pair/" + id, "GET", credential, ""));
+                raw = client.request(address, "/v1/pair/" + id, "GET", credential, "");
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (revision != generation || !id.equals(claimID)) return;
+                    approvalInFlight = false;
+                    scheduleApprovalPoll();
+                });
+                return;
+            }
+            try {
+                JSONObject approval = response(raw);
                 if (!id.equals(approval.getString("id")) || !"web:access".equals(approval.getString("scope"))) throw new Exception("电脑返回了不兼容的数据，请升级电脑端");
-                main.post(() -> { if (revision != generation || !id.equals(claimID)) return; if (approval.optBoolean("approved")) {
-                    try { if (!BuildConfig.TESTING || fingerprint != null) { ConnectionStore.save(this, endpoint, token, fingerprint, connectionRoutes); rememberedComputer = true; } claimID = null; paired = true; computerVerified = true; restoring = true; verify(); }
-                    catch (Exception e) { fail(revision, "无法保存电脑凭据，请重试"); }
-                } else main.postDelayed(approvalPoll, 1500); });
-            } catch (Exception e) { fail(revision, e.getMessage()); }
+                boolean approved = approval.getBoolean("approved");
+                main.post(() -> {
+                    if (revision != generation || !id.equals(claimID)) return;
+                    approvalInFlight = false;
+                    if (!approved) { scheduleApprovalPoll(); return; }
+                    try {
+                        if (!BuildConfig.TESTING || fingerprint != null) {
+                            ConnectionStore.save(this, endpoint, token, fingerprint, connectionRoutes);
+                            rememberedComputer = true;
+                        }
+                        claimID = null; paired = true; computerVerified = true; restoring = true;
+                        if (visible) finishPairing(); else render();
+                    } catch (Exception e) { fail(revision, "无法保存电脑凭据，请重试"); }
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (revision != generation || !id.equals(claimID)) return;
+                    if (AUTHORIZATION_REJECTED.equals(e.getMessage()) && System.currentTimeMillis() >= expiresAt) showApprovalExpired();
+                    else fail(revision, e.getMessage());
+                });
+            }
         });
+    }
+    private void scheduleApprovalPoll() {
+        if (!visible) return;
+        if (System.currentTimeMillis() >= expiresAt) showApprovalExpired();
+        else main.postDelayed(approvalPoll, 1500);
+    }
+    private void showApprovalExpired() {
+        stopNetwork(true);
+        showFailure(FailureKind.PAIRING, "配对确认已超时，请重新生成邀请。");
+    }
+    private void finishPairing() {
+        pairingInProgress = false;
+        verify();
     }
     private void verify() {
         if (node == null || !paired || busy || !visible || hasWebFailure()) return;

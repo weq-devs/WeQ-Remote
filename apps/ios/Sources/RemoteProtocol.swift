@@ -299,17 +299,23 @@ func waitForRemoteApproval(_ claim: PairClaim,
                           pause: () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
                           recover: () async throws -> Void,
                           read: () async throws -> PairApproval) async throws -> PairApproval {
-    while now() < claim.expiresAt {
+    // 回前台可能已超过确认时限，但电脑在时限内保存的批准仍然有效。
+    var firstCheck = true
+    while firstCheck || now() < claim.expiresAt {
+        firstCheck = false
         try Task.checkCancellation()
         do {
             let approval = try await read()
             guard approval.id == claim.id, approval.scope == "web:access" else { throw RemoteError.response }
             if approval.approved { return approval }
         } catch {
+            if case RemoteError.unauthorized = error, now() >= claim.expiresAt { throw RemoteError.expired }
             guard remoteRouteCanRetry(error) else { throw error }
+            guard now() < claim.expiresAt else { throw RemoteError.expired }
             do { try await recover() }
             catch { guard remoteRouteCanRetry(error) else { throw error } }
         }
+        guard now() < claim.expiresAt else { throw RemoteError.expired }
         try await pause()
     }
     throw RemoteError.expired

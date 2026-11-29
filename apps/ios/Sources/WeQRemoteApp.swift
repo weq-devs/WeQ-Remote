@@ -28,10 +28,12 @@ struct WeQRemoteApp: App {
                     if scenePhase == .active { await model.monitorConnectionHealth() }
                 }
                 .task(id: scenePhase) {
+                    guard !Task.isCancelled else { return }
                     if scenePhase == .background {
                         model.suspend()
-                        if model.webSession == nil { await network.stop(disable: false) }
+                        if model.webSession == nil && !model.pairingInProgress { await network.stop(disable: false) }
                     } else if scenePhase == .active {
+                        model.resumePairing()
                         while !Task.isCancelled {
                             if !model.testMode && EmbeddedNetwork.integrationControl == nil && !ProcessInfo.processInfo.arguments.contains("--remote-web-smoke-test") { await model.reconnect() }
                             if model.error != nil && !model.rememberedComputer && model.webSession == nil { return }
@@ -236,8 +238,10 @@ struct RemoteView: View {
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .onChange(of: scenePhase) { _, phase in if phase == .background { pairingTask?.cancel() } }
-        .onDisappear { pairingTask?.cancel() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background && !model.pairingInProgress { pairingTask?.cancel() }
+        }
+        .onDisappear { if !model.pairingInProgress { pairingTask?.cancel() } }
         .task { if EmbeddedNetwork.integrationControl != nil { await network.start() } }
         .sheet(isPresented: $scanning) {
             NavigationStack {
