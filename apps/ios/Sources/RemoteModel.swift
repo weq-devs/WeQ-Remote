@@ -393,26 +393,18 @@ final class RemoteModel: ObservableObject {
         }
     }
 
-    private func connectionSession(endpoint: URL, fingerprint: String?, timeout: TimeInterval? = nil) async throws -> URLSession {
-        if let fingerprint {
-            let configuration = EmbeddedNetwork.configuration()
-            if let timeout { configuration.timeoutIntervalForResource = timeout }
-            return URLSession(configuration: configuration, delegate: NoRedirectDelegate(endpoint: endpoint, fingerprint: fingerprint), delegateQueue: nil)
+    private func connectionAPI(endpoint: URL, fingerprint: String?, timeout: TimeInterval?) async throws -> RemoteAPI {
+        let configuration = EmbeddedNetwork.configuration()
+        if let timeout { configuration.timeoutIntervalForResource = timeout }
+        if endpoint.scheme == "https" {
+            guard let fingerprint else { throw RemoteError.credential }
+            let session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(endpoint: endpoint, fingerprint: fingerprint), delegateQueue: nil)
+            return RemoteAPI(endpoint: endpoint, session: session, deviceInfo: deviceInfo)
         }
-        await network.start()
-        let generation = revision
-        let deadline = ContinuousClock.now + .seconds(45)
-        while !network.connected && ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            guard generation == revision else { throw CancellationError() }
-            await network.refresh()
-            if network.connected { break }
-            if network.loginURL != nil { throw RemoteError.enrollment }
-            try await Task.sleep(for: .milliseconds(500))
-        }
-        try Task.checkCancellation()
-        guard generation == revision else { throw CancellationError() }
-        return try await network.session(timeout: timeout)
+        guard PairingInvitation.isTailnetEndpoint(endpoint) else { throw RemoteError.invitation }
+        let base = try await network.readyAPI(timeout: timeout ?? 45)
+        let session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        return RemoteAPI(endpoint: endpoint, session: session, deviceInfo: deviceInfo, embeddedAPI: base)
     }
 
     private func selectConnection(_ endpoints: [URL], pin: String?, probe: RemoteProbe, token: String? = nil, timeout: TimeInterval? = nil) async throws -> RemoteSelection {
@@ -420,14 +412,14 @@ final class RemoteModel: ObservableObject {
         let (_, selected) = try await selectRemoteRoute(endpoints, discard: { $0.api.session.invalidateAndCancel() }) { endpoint in
             try Task.checkCancellation()
             guard generation == self.revision else { throw CancellationError() }
-            let session = try await self.connectionSession(endpoint: endpoint, fingerprint: endpoint.scheme == "https" ? pin : nil, timeout: timeout)
+            let api = try await self.connectionAPI(endpoint: endpoint, fingerprint: pin, timeout: timeout)
+            let session = api.session
             let probeID = UUID()
             self.probingSessions[probeID] = session
             defer { self.probingSessions.removeValue(forKey: probeID) }
             do {
                 try Task.checkCancellation()
                 guard generation == self.revision else { throw CancellationError() }
-                let api = RemoteAPI(endpoint: endpoint, session: session, deviceInfo: self.deviceInfo)
                 var status: ComputerStatus?
                 var latencyMillis: Int?
                 switch probe {
@@ -567,6 +559,7 @@ final class RemoteModel: ObservableObject {
         SavedConnection.delete()
         rememberedComputer = false
         disconnect()
+        Task { await network.stop() }
     }
 
     init(network: EmbeddedNetwork) {
@@ -812,12 +805,6 @@ final class RemoteModel: ObservableObject {
             code = nil
             message = "电脑在线"
             failure = nil
-            if api.endpoint.scheme == "http" {
-                Task { [weak self] in
-                    guard let self, generation == self.revision else { return }
-                    await self.network.refresh()
-                }
-            }
         } catch is CancellationError {} catch {
             if generation == revision, !Task.isCancelled {
                 connectionFailed()

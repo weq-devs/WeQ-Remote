@@ -1,3 +1,5 @@
+extern char *WeQEmbeddedAPI(int);
+extern void WeQCloseEmbeddedAPI(int);
 
 extern int WeQOpenGateway(const char *, const char *, const char *, const char *);
 extern char *WeQGatewayOrigin(int);

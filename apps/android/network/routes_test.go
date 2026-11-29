@@ -123,12 +123,15 @@ func TestDirectRouteDoesNotWaitForEmbeddedEnrollment(t *testing.T) {
 	embedded, direct := "http://100.64.0.10:7691", "https://192.168.1.8:7691"
 	canceled := make(chan struct{})
 	started := make(chan struct{})
+	finishing := make(chan struct{})
+	defer close(finishing)
 	routes := &remoteRoutes{endpoints: []string{embedded, direct}, clients: make(map[string]*Client)}
 	routes.open = func(ctx context.Context, endpoint string) (*Client, error) {
 		if endpoint == embedded {
 			close(started)
 			<-ctx.Done()
 			close(canceled)
+			<-finishing // tsnet 启动中的调用可能仍需完成清理。
 			return nil, ctx.Err()
 		}
 		select {
@@ -144,12 +147,15 @@ func TestDirectRouteDoesNotWaitForEmbeddedEnrollment(t *testing.T) {
 		})}}, nil
 	}
 	defer routes.close()
-	start := time.Now()
-	if err := routes.selectRoute(); err != nil {
-		t.Fatal(err)
-	}
-	if routes.endpoint != direct || time.Since(start) >= time.Second {
-		t.Fatal("direct route waited for enrollment")
+	selected := make(chan error, 1)
+	go func() { selected <- routes.selectRoute() }()
+	select {
+	case err := <-selected:
+		if err != nil || routes.endpoint != direct {
+			t.Fatalf("direct route failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("direct route waited for enrollment cleanup")
 	}
 	select {
 	case <-canceled:

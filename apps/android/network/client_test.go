@@ -1,6 +1,7 @@
 package androidnet
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,4 +89,30 @@ func TestRequestsFailClosedWithoutNetwork(t *testing.T) {
 	}
 	client.Close()
 	client.Close()
+}
+
+// Attempt cleanup must leave the current node warm even when its route handle is replaced.
+func TestNetworkRetainsNodeAcrossConnectionAttempts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	node := &Client{ctx: ctx, cancel: cancel}
+	network := &Network{client: node, directory: "saved-identity"}
+	route, err := network.NewPendingMultiClient("saved-identity", `["http://100.64.0.10:7691"]`, strings.Repeat("f", 64), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	route.routes.clients["http://100.64.0.10:7691"] = node
+	network.Release(route)
+	network.Release(node)
+	again, err := network.Start("saved-identity", "", "")
+	if err != nil || again != node || ctx.Err() != nil {
+		t.Fatalf("saved node was not retained: %v", err)
+	}
+	network.Destroy()
+	if ctx.Err() == nil {
+		t.Fatal("destroy did not close the saved node")
+	}
+	if _, err := network.Start("saved-identity", "", ""); err == nil {
+		t.Fatal("destroyed owner started a new node")
+	}
 }

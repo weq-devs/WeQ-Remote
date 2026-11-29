@@ -12,18 +12,21 @@ import (
 )
 
 type remoteRoutes struct {
-	mu        sync.Mutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	endpoints []string
-	entry     string
-	pin       string
-	open      func(context.Context, string) (*Client, error)
-	active    *Client
-	endpoint  string
-	clients   map[string]*Client
-	embedded  *Client
-	closed    bool
+	mu           sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelFunc
+	endpoints    []string
+	entry        string
+	pin          string
+	open         func(context.Context, string) (*Client, error)
+	active       *Client
+	endpoint     string
+	clients      map[string]*Client
+	network      *Network
+	ownedNetwork bool
+	stateDir     string
+	authKey      string
+	closed       bool
 	// 已配对设备恢复连接时，选路探测直接读取鉴权状态，结果留给首次状态请求复用。
 	probeToken string
 	probeRaw   string
@@ -45,46 +48,20 @@ func NewMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token string) 
 
 // NewPendingMultiClient 先创建可关闭的连接句柄，让界面能取消正在进行的探测或入网。
 func NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token string) (*Client, error) {
+	return newPendingMultiClient(NewNetwork(), true, stateDir, rawEndpoints, fingerprint, authKey, token)
+}
+
+func (n *Network) NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, token string) (*Client, error) {
+	return newPendingMultiClient(n, false, stateDir, rawEndpoints, fingerprint, "", token)
+}
+
+func newPendingMultiClient(network *Network, owned bool, stateDir, rawEndpoints, fingerprint, authKey, token string) (*Client, error) {
 	var endpoints []string
 	if err := json.Unmarshal([]byte(rawEndpoints), &endpoints); len(rawEndpoints) > 4096 || err != nil || !validRoutes(endpoints, fingerprint) {
 		return nil, errors.New("invalid connection routes")
 	}
-	routes := &remoteRoutes{endpoints: endpoints, pin: fingerprint, clients: make(map[string]*Client), probeToken: token}
-	openEmbedded := func(ctx context.Context) (*Client, error) {
-		var err error
-		if routes.embedded == nil {
-			if authKey != "" {
-				routes.embedded, err = NewEnrolledClient(stateDir, authKey)
-			} else {
-				routes.embedded, err = NewClient(stateDir)
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-		deadline := time.Now().Add(45 * time.Second)
-		for time.Now().Before(deadline) {
-			raw, err := routes.embedded.statusContext(ctx)
-			var status struct {
-				State    string `json:"state"`
-				LoginURL string `json:"loginURL"`
-			}
-			if err == nil && json.Unmarshal([]byte(raw), &status) == nil {
-				if status.State == "Running" {
-					return routes.embedded, nil
-				}
-				if status.LoginURL != "" || status.State == "NeedsMachineAuth" {
-					break
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-		return nil, errors.New("Tailscale 入网未完成，请重新生成包含 Key 的配对码")
-	}
+	routes := &remoteRoutes{endpoints: endpoints, pin: fingerprint, clients: make(map[string]*Client), probeToken: token,
+		network: network, ownedNetwork: owned, stateDir: stateDir, authKey: authKey}
 	if authKey != "" {
 		if !authKeyPattern.MatchString(authKey) {
 			return nil, errors.New("invalid enrollment key")
@@ -100,13 +77,33 @@ func NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token s
 		}
 	}
 	routes.ctx, routes.cancel = context.WithCancel(context.Background())
-	routes.open = func(ctx context.Context, endpoint string) (*Client, error) {
-		if strings.HasPrefix(endpoint, "https:") {
-			return NewDirectClient(endpoint, routes.pin)
-		}
-		return openEmbedded(ctx)
-	}
+
 	return &Client{routes: routes}, nil
+}
+
+func (r *remoteRoutes) openRoute(ctx context.Context, endpoint, pin string) (*Client, error) {
+	if r.open != nil {
+		return r.open(ctx, endpoint)
+	}
+	if strings.HasPrefix(endpoint, "https:") {
+		return NewDirectClient(endpoint, pin)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	client, err := r.network.start(ctx, r.stateDir, "", r.authKey)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := client.waitStatus(ctx)
+	var status struct{ State string }
+	if err == nil && json.Unmarshal([]byte(raw), &status) == nil && status.State == "Running" {
+		return client, nil
+	}
+	return nil, errors.New("Tailscale 入网未完成，请重新生成包含 Key 的配对码")
+}
+
+func (r *remoteRoutes) ownsClient(endpoint string) bool {
+	return r.network == nil || !strings.HasPrefix(endpoint, "http:")
 }
 
 func (c *Client) ConnectRoutes() error {
@@ -185,7 +182,7 @@ func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded 
 		for address, client := range r.clients {
 			if !slices.Contains(r.endpoints, address) {
 				delete(r.clients, address)
-				if client != r.embedded && client != r.active {
+				if r.ownsClient(address) && client != r.active {
 					client.Close()
 				}
 			}
@@ -214,6 +211,7 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 		endpoint string
 		client   *Client
 		delay    time.Duration
+		opened   bool
 	}
 	type outcome struct {
 		candidate
@@ -243,6 +241,7 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 	if len(embedded) > 0 {
 		workers = append(workers, embedded)
 	}
+	pin, probeToken := r.pin, r.probeToken
 	results := make(chan outcome, len(r.endpoints))
 	var pending sync.WaitGroup
 	// 各种连接方式同时启动；同类 HTTPS 备用地址错峰，内嵌路径共用一个 worker。
@@ -263,7 +262,8 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 				}
 				var err error
 				if entry.client == nil {
-					entry.client, err = r.open(ctx, entry.endpoint)
+					entry.client, err = r.openRoute(ctx, entry.endpoint, pin)
+					entry.opened = entry.client != nil
 					if err != nil {
 						results <- outcome{candidate: entry, err: err}
 						continue
@@ -271,8 +271,8 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 				}
 				// 已配对设备用鉴权状态探测；未批准的设备只能读 hello。
 				path, token := "/v1/hello", ""
-				if r.probeToken != "" {
-					path, token = "/v1/status", r.probeToken
+				if probeToken != "" {
+					path, token = "/v1/status", probeToken
 				}
 				raw, err := entry.client.requestContext(ctx, entry.endpoint, path, "GET", token, "")
 				if err != nil {
@@ -321,38 +321,41 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 		}(worker)
 	}
 	go func() { pending.Wait(); close(results) }()
-	var winner *candidate
-	failure := errors.New("无法连接电脑，请检查局域网或 Tailscale 连接")
-	decided := false
-	for result := range results {
-		if result.client != nil {
-			r.clients[result.endpoint] = result.client
+	discard := func(entry candidate) {
+		if entry.opened && r.ownsClient(entry.endpoint) {
+			entry.client.Close()
 		}
-		if decided {
+	}
+	finish := func() {
+		cancel()
+		go func() {
+			for pending := range results {
+				discard(pending.candidate)
+			}
+		}()
+	}
+	failure := errors.New("无法连接电脑，请检查局域网或 Tailscale 连接")
+	for result := range results {
+		if result.err != nil {
+			discard(result.candidate)
+			if result.fatal {
+				finish()
+				return result.err
+			}
+			if errors.Is(result.err, errPinnedCertificate) {
+				failure = result.err
+			}
 			continue
 		}
-		if result.err == nil {
-			selected := result.candidate
-			winner = &selected
-			r.probeRaw = result.probeRaw
-			decided = true
-			cancel()
-		} else if result.fatal {
-			failure = result.err
-			decided = true
-			cancel()
-		} else if errors.Is(result.err, errPinnedCertificate) {
-			failure = result.err
+		finish()
+		if r.active != nil && r.active != result.client {
+			r.active.CloseWeb()
 		}
+		r.clients[result.endpoint] = result.client
+		r.active, r.endpoint, r.probeRaw = result.client, result.endpoint, result.probeRaw
+		return nil
 	}
-	if winner == nil {
-		return failure
-	}
-	if r.active != nil && r.active != winner.client {
-		r.active.CloseWeb()
-	}
-	r.active, r.endpoint = winner.client, winner.endpoint
-	return nil
+	return failure
 }
 
 func (r *remoteRoutes) checkConnection(ctx context.Context, endpoint, token string, recoverRoutes bool) (string, error) {
@@ -445,13 +448,13 @@ func (r *remoteRoutes) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
-	for _, client := range r.clients {
-		if client != r.embedded {
+	for endpoint, client := range r.clients {
+		if r.ownsClient(endpoint) {
 			client.Close()
 		}
 	}
-	if r.embedded != nil {
-		r.embedded.Close()
+	if r.ownedNetwork {
+		r.network.Close()
 	}
 	r.clients = nil
 	r.active = nil

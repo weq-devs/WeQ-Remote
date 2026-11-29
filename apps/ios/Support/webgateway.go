@@ -6,23 +6,199 @@ package main
 import "C"
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/tailscale/libtailscale/webgateway"
+	"tailscale.com/ipn"
 )
 
 var weqGateways struct {
 	sync.Mutex
 	next   C.int
 	active map[C.int]*webgateway.Gateway
+}
+
+type embeddedAPI struct {
+	origin    string
+	server    *http.Server
+	transport *http.Transport
+}
+
+var embeddedAPIs = struct {
+	sync.Mutex
+	nodes map[C.int]*embeddedAPI
+}{nodes: make(map[C.int]*embeddedAPI)}
+
+var tailnetPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var pairStatusPath = regexp.MustCompile(`^/v1/pair/[a-f0-9-]{36}$`)
+
+func embeddedTarget(raw string) *url.URL {
+	target, err := url.Parse(raw)
+	if err != nil || target.Scheme != "http" || target.User != nil || target.Path != "" ||
+		target.ForceQuery || target.RawQuery != "" || target.Fragment != "" {
+		return nil
+	}
+	ip, err := netip.ParseAddr(target.Hostname())
+	port, portErr := strconv.Atoi(target.Port())
+	if err != nil || !tailnetPrefix.Contains(ip) || portErr != nil || port < 1 || port > 65535 {
+		return nil
+	}
+	return target
+}
+
+//export WeQEmbeddedAPI
+func WeQEmbeddedAPI(node C.int) *C.char {
+	embeddedAPIs.Lock()
+	defer embeddedAPIs.Unlock()
+	if api := embeddedAPIs.nodes[node]; api != nil {
+		return C.CString(api.origin)
+	}
+	server := getServer(node)
+	if server == nil {
+		return nil
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil
+	}
+	secret := "/" + rand.Text()
+	api := &embeddedAPI{
+		origin: "http://" + listener.Addr().String() + secret,
+		transport: &http.Transport{DialContext: server.s.Dial, MaxIdleConns: 32, MaxIdleConnsPerHost: 8,
+			IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 12 * time.Second},
+	}
+	api.server = &http.Server{ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path, authorized := strings.CutPrefix(r.URL.Path, secret+"/")
+			if !authorized || r.Host != listener.Addr().String() || r.URL.RawQuery != "" {
+				http.NotFound(w, r)
+				return
+			}
+			if path == "status" && r.Method == http.MethodGet {
+				writeEmbeddedStatus(w, r, server)
+				return
+			}
+			path = "/" + path
+			if !(r.Method == http.MethodGet && (path == "/v1/hello" || path == "/v1/status" || pairStatusPath.MatchString(path)) ||
+				r.Method == http.MethodPost && path == "/v1/pair") {
+				http.NotFound(w, r)
+				return
+			}
+			target := embeddedTarget(r.Header.Get("X-WeQ-Tailnet-Endpoint"))
+			if target == nil {
+				http.Error(w, "invalid target", http.StatusBadRequest)
+				return
+			}
+			api.request(w, r, target.JoinPath(path))
+		})}
+	embeddedAPIs.nodes[node] = api
+	go api.server.Serve(listener)
+	return C.CString(api.origin)
+}
+
+func (api *embeddedAPI) request(w http.ResponseWriter, r *http.Request, target *url.URL) {
+	defer r.Body.Close()
+	var body io.Reader
+	if r.Method == http.MethodPost {
+		body = http.MaxBytesReader(w, r.Body, 4096)
+	}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), body)
+	if err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	for _, name := range []string{"Accept", "Content-Type", "Authorization", "X-WeQ-Device"} {
+		if value := r.Header.Get(name); value != "" {
+			req.Header.Set(name, value)
+		}
+	}
+	response, err := api.transport.RoundTrip(req)
+	if err != nil {
+		w.Header().Set("X-WeQ-Local-Transport-Error", "1")
+		http.Error(w, "remote network unavailable", http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		w.WriteHeader(response.StatusCode)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, 65537))
+	if err != nil {
+		w.Header().Set("X-WeQ-Local-Transport-Error", "1")
+		http.Error(w, "remote response interrupted", http.StatusBadGateway)
+		return
+	}
+	if len(data) > 65536 {
+		http.Error(w, "response too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, _ = w.Write(data)
+}
+
+func writeEmbeddedStatus(w http.ResponseWriter, r *http.Request, server *server) {
+	ctx := r.Context()
+	client, err := server.s.LocalClient()
+	if err == nil {
+		err = func() error {
+			watcher, err := client.WatchIPNBus(ctx, ipn.NotifyInitialState)
+			if err != nil {
+				return err
+			}
+			defer watcher.Close()
+			for {
+				event, err := watcher.Next()
+				if err != nil {
+					return err
+				}
+				if event.ErrMessage != nil {
+					return errors.New("embedded network startup failed")
+				}
+				if event.State != nil && (*event.State == ipn.Running || *event.State == ipn.NeedsMachineAuth) ||
+					event.BrowseToURL != nil && *event.BrowseToURL != "" {
+					status, err := client.StatusWithoutPeers(ctx)
+					if err != nil {
+						return err
+					}
+					w.Header().Set("Content-Type", "application/json")
+					return json.NewEncoder(w).Encode(status)
+				}
+			}
+		}()
+	}
+	if err != nil && ctx.Err() == nil {
+		http.Error(w, "embedded network unavailable", http.StatusBadGateway)
+	}
+}
+
+//export WeQCloseEmbeddedAPI
+func WeQCloseEmbeddedAPI(node C.int) {
+	embeddedAPIs.Lock()
+	api := embeddedAPIs.nodes[node]
+	delete(embeddedAPIs.nodes, node)
+	embeddedAPIs.Unlock()
+	if api != nil {
+		_ = api.server.Close()
+		api.transport.CloseIdleConnections()
+	}
 }
 
 func weqGateway(id C.int) *webgateway.Gateway {
@@ -82,18 +258,20 @@ func WeQAttachGateway(id, node C.int, endpoint, fingerprint, release *C.char, st
 	if gateway == nil || err != nil || target.Host == "" {
 		return 0
 	}
-	transport := &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 8,
-		IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 12 * time.Second}
+	var transport *http.Transport
 	switch {
 	case target.Scheme == "http" && node > 0:
-		server := getServer(node)
-		if server == nil {
+		embeddedAPIs.Lock()
+		api := embeddedAPIs.nodes[node]
+		embeddedAPIs.Unlock()
+		if api == nil || embeddedTarget(target.String()) == nil {
 			return 0
 		}
-		transport.DialContext = server.s.Dial
+		transport = api.transport
 	case target.Scheme == "https" && webgateway.Credential(C.GoString(fingerprint)):
 		pin := C.GoString(fingerprint)
-		transport.ForceAttemptHTTP2 = true
+		transport = &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 8,
+			IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 12 * time.Second, ForceAttemptHTTP2: true}
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true,
 			VerifyConnection: func(state tls.ConnectionState) error {
 				if len(state.PeerCertificates) == 0 {

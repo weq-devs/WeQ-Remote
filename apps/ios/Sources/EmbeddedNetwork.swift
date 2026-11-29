@@ -35,7 +35,9 @@ final class EmbeddedNetwork: ObservableObject {
     @Published private(set) var address: String?
     private var node: TailscaleNode?
     private var revision = 0
-    private var refreshing = false
+    private var apiBase: URL?
+    private var starting: Task<Void, Never>?
+    private var startupWaiters: [UUID: AsyncThrowingStream<URL, Error>.Continuation] = [:]
     private var closing: Task<Void, Never>?
     private let controlURL: String
     private var enrollmentKey: String?
@@ -63,17 +65,14 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     func start() async {
-        guard !enabled else { return }
-        enabled = true
-        message = "正在连接"
-        await refresh()
+        _ = try? await readyAPI()
     }
 
     static func enrollmentStateName(_ key: String) -> String {
         "WeQRemoteNetwork-Enrolled-" + SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    // 只在用户确认后调用；新 Key 用独立节点，避免已有登录身份忽略新 Key。
+    // 新 Key 按身份存储，只有成功入网后才将它用于下次连接。
     func enroll(authKey: String, expiresAt: Double) async throws {
         guard Self.integrationControl == nil, PairingInvitation.validAuthKey(authKey),
               expiresAt > Date().timeIntervalSince1970 * 1000 else { throw RemoteError.enrollment }
@@ -82,48 +81,53 @@ final class EmbeddedNetwork: ObservableObject {
         let previousStateName = stateName
         stateName = Self.enrollmentStateName(authKey)
         enrollmentKey = authKey
-        enabled = true
         let generation = revision
-        let deadline = ContinuousClock.now + .seconds(45)
         do {
-            while ContinuousClock.now < deadline, expiresAt > Date().timeIntervalSince1970 * 1000 {
-                try Task.checkCancellation()
-                guard generation == revision, enabled else { throw CancellationError() }
-                await refresh()
-                try Task.checkCancellation()
-                guard generation == revision, enabled else { throw CancellationError() }
-                if connected {
-                    UserDefaults.standard.set(stateName, forKey: "enrollmentState")
-                    return
-                }
-                if loginURL != nil || message == "等待网络管理员批准" || message == "网络连接失败，请重试" { break }
-                try await Task.sleep(for: .milliseconds(500))
-            }
+            let timeLeft = expiresAt / 1000 - Date().timeIntervalSince1970
+            guard timeLeft > 0 else { throw RemoteError.enrollment }
+            _ = try await readyAPI(timeout: min(45, timeLeft))
+            try Task.checkCancellation()
+            guard generation == revision else { throw CancellationError() }
+            UserDefaults.standard.set(stateName, forKey: "enrollmentState")
         } catch {
             if generation == revision {
                 await stop(waitForClose: false)
                 stateName = previousStateName
             }
-            throw error
+            if error is CancellationError { throw error }
+            throw RemoteError.enrollment
         }
-        if generation == revision { await stop(waitForClose: false); stateName = previousStateName }
-        throw RemoteError.enrollment
     }
 
-    func refresh() async {
-        guard enabled, !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
+    // 调用方可取消等待。实际启动由节点管理，供后续连接继续使用。
+    private func openAPI() async throws -> URL {
+        try Task.checkCancellation()
+        if let apiBase { return apiBase }
+        let id = UUID()
+        let (events, continuation) = AsyncThrowingStream<URL, Error>.makeStream()
+        startupWaiters[id] = continuation
+        defer { startupWaiters.removeValue(forKey: id) }
+        if starting == nil { startNode() }
+        var iterator = events.makeAsyncIterator()
+        guard let base = try await iterator.next() else { throw CancellationError() }
+        try Task.checkCancellation()
+        return base
+    }
+
+    private func startNode() {
         let generation = revision
-        do {
-            if let closing { await closing.value }
-            guard generation == revision, enabled else { return }
+        let pendingClose = closing
+        let control = controlURL
+        let authKey = enrollmentKey
+        enrollmentKey = nil
+        let directoryName = stateName ?? (control == kDefaultControlURL ? "WeQRemoteNetwork" : "WeQRemoteNetwork-Integration")
+        enabled = true
+        message = "正在连接"
+        starting = Task {
+            await pendingClose?.value
+            guard generation == revision else { return }
             closing = nil
-            if node == nil {
-                let control = controlURL
-                let authKey = enrollmentKey
-                enrollmentKey = nil
-                let directoryName = stateName ?? (control == kDefaultControlURL ? "WeQRemoteNetwork" : "WeQRemoteNetwork-Integration")
+            do {
                 let created = try await Task.detached(priority: .utility) {
                     var directory = try FileManager.default.url(for: .applicationSupportDirectory,
                         in: .userDomainMask, appropriateFor: nil, create: true)
@@ -136,35 +140,73 @@ final class EmbeddedNetwork: ObservableObject {
                     return try TailscaleNode(config: Configuration(hostName: "weq-remote-ios", path: directory.path,
                         authKey: authKey, controlURL: control, ephemeral: false), logger: SilentLogger())
                 }.value
-                guard generation == revision, enabled else { try? await created.close(); return }
+                let handle = await created.tailscale ?? 0
+                guard generation == revision else { try? await created.close(); return }
+                guard let raw = WeQEmbeddedAPI(handle) else {
+                    try? await created.close()
+                    throw RemoteError.network
+                }
+                defer { free(raw) }
+                guard let base = URL(string: String(cString: raw)) else {
+                    WeQCloseEmbeddedAPI(handle)
+                    try? await created.close()
+                    throw RemoteError.network
+                }
                 node = created
+                apiBase = base
+                finishStartup(.success(base), generation: generation)
+            } catch {
+                finishStartup(.failure(error), generation: generation)
             }
-            guard let node else { throw RemoteError.network }
-            let raw = try await node.statusJSON()
-            guard raw.count < 1_048_576, generation == revision else { return }
-            let status = try JSONDecoder().decode(TailnetStatus.self, from: raw)
-            connected = status.BackendState == "Running"
-            loginURL = status.loginURL
-            address = connected ? status.TailscaleIPs?.first : nil
-            switch status.BackendState {
-            case "Running": message = "已连接"
-            case "NeedsLogin": message = "等待网络登录"
-            case "NeedsMachineAuth": message = "等待网络管理员批准"
-            default: message = "正在连接"
-            }
-        } catch {
-            if generation == revision { connected = false; message = "网络连接失败，请重试" }
         }
     }
 
-    func session(timeout: TimeInterval? = nil) async throws -> URLSession {
-        guard connected, let node else { throw RemoteError.network }
-        let configuration = Self.configuration()
-        if let timeout { configuration.timeoutIntervalForResource = timeout }
+    private func finishStartup(_ result: Result<URL, Error>, generation: Int) {
+        guard generation == revision else { return }
+        starting = nil
+        if case .failure = result { message = "网络连接失败，请重试" }
+        for waiter in startupWaiters.values {
+            switch result {
+            case .success(let base): waiter.yield(base); waiter.finish()
+            case .failure(let error): waiter.finish(throwing: error)
+            }
+        }
+        startupWaiters.removeAll()
+    }
+
+    func readyAPI(timeout: TimeInterval = 45) async throws -> URL {
         let generation = revision
-        try await configuration.proxyVia(node)
-        guard generation == revision, connected else { throw CancellationError() }
-        return URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        do {
+            return try await withRemoteTimeout(timeout) {
+                let base = try await self.openAPI()
+                let configuration = Self.configuration()
+                configuration.timeoutIntervalForRequest = timeout
+                configuration.timeoutIntervalForResource = timeout
+                let session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+                defer { session.invalidateAndCancel() }
+                let (data, response) = try await session.data(from: base.appendingPathComponent("status"))
+                try Task.checkCancellation()
+                guard generation == self.revision else { throw CancellationError() }
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RemoteError.network }
+                let status = try JSONDecoder().decode(TailnetStatus.self, from: data)
+                self.connected = status.BackendState == "Running"
+                self.loginURL = status.loginURL
+                self.address = self.connected ? status.TailscaleIPs?.first : nil
+                switch status.BackendState {
+                case "Running": self.message = "已连接"; return base
+                case "NeedsLogin": self.message = "等待网络登录"
+                case "NeedsMachineAuth": self.message = "等待网络管理员批准"
+                default: self.message = "网络连接失败，请重试"
+                }
+                throw RemoteError.enrollment
+            }
+        } catch {
+            if Task.isCancelled || generation != revision { throw CancellationError() }
+            if case RemoteError.enrollment = error { throw error }
+            connected = false
+            message = "网络连接失败，请重试"
+            throw RemoteError.network
+        }
     }
 
     private var gateway: Int32 = 0
@@ -272,17 +314,32 @@ final class EmbeddedNetwork: ObservableObject {
         return configuration
     }
 
-    func stop(disable: Bool = true, waitForClose: Bool = true) async {
+    func stop(waitForClose: Bool = true) async {
         revision += 1
         enrollmentKey = nil
-        if disable { enabled = false }
+        enabled = false
         connected = false
         loginURL = nil
         address = nil
-        message = disable ? "未启动" : "已暂停"
+        message = "未启动"
         let previous = node
+        let pendingStart = starting
         node = nil
-        if let previous { closing = Task { try? await previous.close() } }
+        apiBase = nil
+        starting = nil
+        for waiter in startupWaiters.values { waiter.finish(throwing: CancellationError()) }
+        startupWaiters.removeAll()
+        if previous != nil || pendingStart != nil {
+            let previousClose = closing
+            closing = Task {
+                await previousClose?.value
+                await pendingStart?.value
+                if let previous {
+                    if let handle = await previous.tailscale { WeQCloseEmbeddedAPI(handle) }
+                    try? await previous.close()
+                }
+            }
+        }
         if waitForClose { await closing?.value }
     }
 }

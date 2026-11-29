@@ -25,6 +25,8 @@ import java.util.concurrent.Future;
 import org.json.JSONObject;
 import androidnet.Androidnet;
 import androidnet.Client;
+import androidnet.Network;
+import androidnet.StatusWait;
 import androidnet.WebGateway;
 
 public final class MainActivity extends Activity {
@@ -49,7 +51,10 @@ public final class MainActivity extends Activity {
     final ExecutorService worker = Executors.newSingleThreadExecutor();
     final ExecutorService cacheWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService closer = Executors.newSingleThreadExecutor();
+    private final ExecutorService pathWorker = Executors.newSingleThreadExecutor();
+    private final Network tailscale = Androidnet.newNetwork();
     private Client node;
+    private StatusWait awaitingNetwork;
     private volatile int generation;
     private volatile Future<?> closing;
     private boolean enabled, online, busy, paired, visible;
@@ -65,7 +70,7 @@ public final class MainActivity extends Activity {
     private boolean rememberedComputer, hasCachedWeb;
     private long expiresAt;
     private String testControl;
-    private String networkDirectory;
+    private String networkDirectory, pendingNetworkDirectory;
     private Invitation enrolling;
     private long enrollmentDeadline;
     private View setupView;
@@ -133,7 +138,6 @@ public final class MainActivity extends Activity {
         else failWebLoad(FailureKind.WEB_TIMEOUT, detail);
     };
     private boolean reconnectPaused;
-    private final Runnable networkPoll = new Runnable() { public void run() { refreshNetwork(); } };
     private final Runnable approvalPoll = new Runnable() { public void run() { pollApproval(); } };
     private final Runnable reconnectPoll = () -> {
         if (!visible || busy || reconnectPaused) return;
@@ -141,29 +145,62 @@ public final class MainActivity extends Activity {
         else if (claimID == null) restoreComputer();
     };
 
+    private android.net.Network defaultNetwork;
+    private android.net.LinkProperties defaultLink;
+    private volatile long pathRevision;
+
     private void startPathMonitor() {
         connectivity = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         if (connectivity == null || pathMonitor != null) return;
         pathMonitor = new android.net.ConnectivityManager.NetworkCallback() {
-            @Override public void onCapabilitiesChanged(android.net.Network network, android.net.NetworkCapabilities capabilities) { main.post(() -> publishNetworkCost()); }
-            @Override public void onAvailable(android.net.Network network) { main.post(() -> { if (pathMonitor == this) pathChanged(true); }); }
-            @Override public void onLost(android.net.Network network) { main.post(() -> { if (pathMonitor == this) pathChanged(connectivity.getActiveNetwork() != null); }); }
+            @Override public void onCapabilitiesChanged(android.net.Network network, android.net.NetworkCapabilities capabilities) {
+                main.post(() -> publishNetworkCost());
+            }
+            @Override public void onLinkPropertiesChanged(android.net.Network network, android.net.LinkProperties properties) {
+                main.post(() -> { if (pathMonitor == this) pathChanged(network, properties); });
+            }
+            @Override public void onLost(android.net.Network network) {
+                main.post(() -> { if (pathMonitor == this && network.equals(defaultNetwork)) pathChanged(null, null); });
+            }
         };
         connectivity.registerDefaultNetworkCallback(pathMonitor);
         android.content.IntentFilter filter = new android.content.IntentFilter(android.net.ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED);
         if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(dataSaverReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(dataSaverReceiver, filter);
-        pathChanged(connectivity.getActiveNetwork() != null);
+        android.net.Network active = connectivity.getActiveNetwork();
+        pathChanged(active, active == null ? null : connectivity.getLinkProperties(active));
     }
 
-    private void pathChanged(boolean available) {
+    private void pathChanged(android.net.Network network, android.net.LinkProperties properties) {
         publishNetworkCost();
         if (!visible || pathMonitor == null) return;
-        boolean changed = health.networkAvailable != available;
+        boolean available = network != null;
+        boolean changed = health.networkAvailable != available || !Objects.equals(defaultNetwork, network) || !Objects.equals(defaultLink, properties);
+        defaultNetwork = network;
+        defaultLink = properties;
         health.networkChanged(available, SystemClock.elapsedRealtime());
         publishConnectionHealth();
         scheduleConnectionWarning();
-        if (changed) requestConnectionCheck(true);
+        if (!changed) return;
+        long revision = ++pathRevision;
+        pathWorker.execute(() -> {
+            if (revision != pathRevision) return;
+            try {
+                String name = properties == null || properties.getInterfaceName() == null ? "" : properties.getInterfaceName();
+                String gateway = "";
+                if (properties != null) {
+                    for (android.net.RouteInfo route : properties.getRoutes()) {
+                        if (!route.isDefaultRoute() || route.getGateway() == null || route.getGateway().isAnyLocalAddress()) continue;
+                        gateway = route.getGateway().getHostAddress().split("%")[0];
+                        if (route.getGateway() instanceof java.net.Inet4Address) break;
+                    }
+                }
+                Androidnet.updateNetwork(interfaceSnapshot(), name, gateway);
+            } catch (Exception ignored) {
+                // 路径读取失败时仍验证电脑连接。
+            }
+            main.post(() -> { if (revision == pathRevision) requestConnectionCheck(true); });
+        });
     }
 
     private final android.content.BroadcastReceiver dataSaverReceiver = new android.content.BroadcastReceiver() {
@@ -302,9 +339,9 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(healthDeadline);
         if (connectivity != null && pathMonitor != null) { connectivity.unregisterNetworkCallback(pathMonitor); unregisterReceiver(dataSaverReceiver); }
         pathMonitor = null;
+        defaultNetwork = null; defaultLink = null; pathRevision++;
         main.removeCallbacks(reconnectPoll);
         main.removeCallbacks(approvalPoll);
-        main.removeCallbacks(networkPoll);
         if (webView == null && !pairingInProgress) {
             HomeFailure previousFailure = failure;
             stopNetwork(false);
@@ -328,8 +365,9 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         stopNetwork(true);
+        closer.submit(tailscale::destroy);
         main.removeCallbacksAndMessages(null);
-        worker.shutdownNow(); cacheWorker.shutdownNow(); closer.shutdown();
+        worker.shutdownNow(); cacheWorker.shutdownNow(); pathWorker.shutdownNow(); closer.shutdown();
         super.onDestroy();
     }
     @Override protected void onNewIntent(Intent intent) {
@@ -565,7 +603,7 @@ public final class MainActivity extends Activity {
         retryButton.setGravity(android.view.Gravity.CENTER);
         retryButton.setVisibility(View.GONE);
         retryButton.setOnClickListener(view -> {
-            if (isConnecting()) { reconnectPaused = true; stopNetwork(true); }
+            if (isConnecting()) { reconnectPaused = true; disconnectNetwork(); }
             else if (canReloadFailedWeb()) reloadWebView();
             else retryComputer();
         });
@@ -815,7 +853,7 @@ public final class MainActivity extends Activity {
             .setNegativeButton("取消", null)
             .setPositiveButton("删除电脑", (dialog, which) -> {
                 reconnectPaused = true;
-                closeWeb(); ConnectionStore.delete(this); rememberedComputer = false; Androidnet.clearWebCache(); stopNetwork(true);
+                closeWeb(); ConnectionStore.delete(this); rememberedComputer = false; Androidnet.clearWebCache(); disconnectNetwork();
             }).show();
     }
 
@@ -860,7 +898,7 @@ public final class MainActivity extends Activity {
             connection.addView(button("断开连接", () -> {
                 menu.dismiss();
                 reconnectPaused = true;
-                stopNetwork(true);
+                disconnectNetwork();
                 if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
                     setupView.setAlpha(0);
                     setupView.animate().alpha(1).setDuration(180).start();
@@ -1085,10 +1123,10 @@ public final class MainActivity extends Activity {
                 if (revision != generation) return;
                 String base = new java.io.File(getNoBackupFilesDir(), testControl == null ? "tailnet" : "tailnet-integration").getAbsolutePath();
                 String directory = authKey != null ? Androidnet.authStateDir(base, authKey) : networkDirectory != null ? networkDirectory : base;
-                Client client = testControl != null ? Androidnet.newTestClient(directory, testControl) : authKey != null ? Androidnet.newEnrolledClient(directory, authKey) : Androidnet.newClient(directory);
+                Client client = tailscale.start(directory, testControl == null ? "" : testControl, authKey == null ? "" : authKey);
                 main.post(() -> {
                     if (revision != generation || (!visible && !pairingInProgress) || hasWebFailure()) { closeClient(client); return; }
-                    networkDirectory = directory; node = client; busy = false; refreshNetwork();
+                    node = client; pendingNetworkDirectory = directory; refreshNetwork();
                 });
             } catch (Exception e) { main.post(() -> { if (revision == generation) {
                 enrolling = null; busy = false; enabled = false; networkState.setText("Tailscale：未启动");
@@ -1098,18 +1136,23 @@ public final class MainActivity extends Activity {
     }
     private void refreshNetwork() {
         final Client client = node; final int revision = generation;
-        if (client == null || !visible) return;
+        if (client == null || !visible || awaitingNetwork != null) return;
+        long timeout = 45000;
+        if (enrolling != null) timeout = Math.min(enrollmentDeadline - SystemClock.elapsedRealtime(), enrolling.expiresAt - System.currentTimeMillis());
+        StatusWait readiness = client.newStatusWait(Math.max(1, timeout));
+        awaitingNetwork = readiness;
         worker.execute(() -> {
             try {
-                JSONObject status = new JSONObject(client.status());
+                JSONObject status = new JSONObject(readiness.result());
                 String state = status.getString("state"); String auth = status.optString("loginURL");
                 main.post(() -> {
                     if (revision != generation || hasWebFailure()) return;
+                    awaitingNetwork = null; busy = false;
                     online = "Running".equals(state); loginURL = safeLogin(auth);
                     networkState.setText("Tailscale：" + (online ? "已连接" : "NeedsMachineAuth".equals(state) ? "等待网络管理员批准" : loginURL != null ? "等待网络登录" : "正在连接"));
                     if (online) connectionRoute = "内嵌 Tailscale";
                     if (restoring && online) { busy = false; verify(); return; }
-                    if (restoring && loginURL != null) {
+                    if (restoring && !online) {
                         fail(revision, "Tailscale 入网授权需更新，请在电脑生成包含 Key 的配对码，再扫码更新连接。", FailureKind.CONNECTION);
                         return;
                     }
@@ -1117,6 +1160,7 @@ public final class MainActivity extends Activity {
                         if (online) {
                             Invitation link = enrolling; enrolling = null;
                             Runnable resume = enrollmentAction; enrollmentAction = null;
+                            networkDirectory = pendingNetworkDirectory;
                             getPreferences(MODE_PRIVATE).edit().putString("networkState", new java.io.File(networkDirectory).getName()).apply();
                             busy = false;
                             if (resume != null) resume.run(); else claim(link);
@@ -1129,12 +1173,13 @@ public final class MainActivity extends Activity {
                         busy = true;
                     }
                     render();
-                    if (!online && loginURL == null && visible) {
-                        main.removeCallbacks(networkPoll);
-                        main.postDelayed(networkPoll, 1500);
-                    }
                 });
-            } catch (Exception e) { main.post(() -> { if (revision == generation) fail(revision, "网络状态读取失败，请重新连接"); }); }
+            } catch (Exception e) { main.post(() -> {
+                if (revision != generation) return;
+                awaitingNetwork = null;
+                fail(revision, enrolling == null ? "网络状态读取失败，请重新连接" : "入网未完成，请检查 Key 或管理员批准后重试。",
+                    enrolling == null ? FailureKind.CONNECTION : FailureKind.PAIRING);
+            }); }
         });
     }
     private String safeLogin(String value) {
@@ -1158,14 +1203,21 @@ public final class MainActivity extends Activity {
     private void stopNetwork(boolean disable) {
         generation++; if (disable) enabled = false;
         enrolling = null; enrollmentAction = null; invitation.setText("");
-        main.removeCallbacks(networkPoll); main.removeCallbacks(approvalPoll); main.removeCallbacks(reconnectPoll);
+        main.removeCallbacks(approvalPoll); main.removeCallbacks(reconnectPoll);
+        if (awaitingNetwork != null) awaitingNetwork.close();
+        awaitingNetwork = null; pendingNetworkDirectory = null;
         Client previous = node; node = null; online = false; loginURL = null; busy = false;
         clearComputer(); networkState.setText(enabled ? "Tailscale：已暂停" : "Tailscale：未启动"); render();
         if (previous != null) closeClient(previous);
     }
+    private void disconnectNetwork() {
+        stopNetwork(true);
+        closing = closer.submit(tailscale::close);
+    }
     private void closeClient(Client client) {
-        try { closing = closer.submit(client::close); }
-        catch (java.util.concurrent.RejectedExecutionException stopped) { Thread cleanup = new Thread(client::close, "weq-network-close"); cleanup.setDaemon(true); cleanup.start(); }
+        Runnable release = () -> tailscale.release(client);
+        try { closing = closer.submit(release); }
+        catch (java.util.concurrent.RejectedExecutionException stopped) { Thread cleanup = new Thread(release, "weq-network-close"); cleanup.setDaemon(true); cleanup.start(); }
     }
     private void clearComputer() {
         healthEpoch++; connectionRecovery = 0;
@@ -1239,7 +1291,7 @@ public final class MainActivity extends Activity {
                 String base = new java.io.File(getNoBackupFilesDir(), "tailnet").getAbsolutePath();
                 String directory = networkDirectory != null ? networkDirectory : base;
                 if (revision != generation) return;
-                Client client = Androidnet.newPendingMultiClient(directory, routes, pin, "", token);
+                Client client = tailscale.newPendingMultiClient(directory, routes, pin, token);
                 main.post(() -> {
                     if (revision != generation || hasWebFailure() || !canUseRoute()) { closeClient(client); return; }
                     node = client;
@@ -1466,7 +1518,6 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             FailureKind failureKind = FailureKind.CONNECTION;
             try {
-                Androidnet.setInterfaces(interfaceSnapshot());
                 long started = SystemClock.elapsedRealtime();
                 String raw = liveCheck ? client.checkConnection(address, credential, timeout, recoverRoutes) : client.request(address, "/v1/status", "GET", credential, "");
                 failureKind = FailureKind.VERIFICATION;
@@ -1739,7 +1790,6 @@ public final class MainActivity extends Activity {
 
     private void finishWebFailure(FailureKind kind, String detail) {
         main.removeCallbacks(reconnectPoll);
-        main.removeCallbacks(networkPoll);
         main.removeCallbacks(webStartupTimeout);
         busy = false; restoring = false; webLoaded = false; webMenuReady = false;
         failure = new HomeFailure(kind, detail);
@@ -1838,8 +1888,8 @@ public final class MainActivity extends Activity {
             if (visible) main.postDelayed(reconnectPoll, webLoaded ? health.checkInterval() : 5000);
             return;
         }
-        if (revoked) { closeWeb(); ConnectionStore.delete(this); rememberedComputer = false; Androidnet.clearWebCache(); }
-        stopNetwork(true);
+        if (revoked) { closeWeb(); ConnectionStore.delete(this); rememberedComputer = false; Androidnet.clearWebCache(); disconnectNetwork(); }
+        else stopNetwork(true);
         if (revoked) showFailure(FailureKind.AUTHORIZATION, AUTHORIZATION_REJECTED);
         else if (rejected && updateFailed) showFailure(FailureKind.VERIFICATION, "新入口未接受现有授权，原连接已保留。");
         else showFailure(wasPaired ? kind : FailureKind.PAIRING, rejected ? "电脑未接受本次配对，请生成新的配对码。" : message == null ? "请重试。" : message);

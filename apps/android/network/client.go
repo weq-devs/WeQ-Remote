@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"tailscale.com/envknob"
+	"tailscale.com/ipn"
 	"tailscale.com/net/netmon"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
@@ -29,6 +30,8 @@ import (
 
 var interfaceMu sync.RWMutex
 var interfaces []netmon.Interface
+var monitors = make(map[*netmon.Monitor]struct{})
+var updateDefaultRoute = func(string, string) {}
 
 var errPinnedCertificate = errors.New("computer certificate changed; pair again")
 
@@ -78,10 +81,95 @@ func SetInterfaces(raw string) error {
 	return nil
 }
 
+// UpdateNetwork publishes the default path before waking every active embedded monitor.
+func UpdateNetwork(raw, interfaceName, gateway string) error {
+	if err := SetInterfaces(raw); err != nil {
+		return err
+	}
+	updateDefaultRoute(interfaceName, gateway)
+	interfaceMu.RLock()
+	defer interfaceMu.RUnlock()
+	for monitor := range monitors {
+		monitor.InjectEvent()
+	}
+	return nil
+}
+
+// Network owns the embedded node independently of connection attempts and pages.
+type Network struct {
+	mu        sync.Mutex
+	client    *Client
+	directory string
+	closed    bool
+}
+
+func NewNetwork() *Network { return &Network{} }
+
+func (n *Network) Start(directory, control, authKey string) (*Client, error) {
+	if authKey != "" && !authKeyPattern.MatchString(authKey) {
+		return nil, errors.New("invalid enrollment key")
+	}
+	if control != "" && !validTestControl(control) {
+		return nil, errors.New("invalid test control")
+	}
+	return n.start(context.Background(), directory, control, authKey)
+}
+
+func (n *Network) start(ctx context.Context, directory, control, authKey string) (*Client, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if n.closed {
+		return nil, errors.New("network owner closed")
+	}
+	if n.client != nil && n.directory == directory {
+		return n.client, nil
+	}
+	if n.client != nil {
+		n.client.Close()
+		n.client = nil
+	}
+	var err error
+	n.client, err = startClient(directory, control, authKey)
+	n.directory = directory
+	return n.client, err
+}
+
+// Release closes a connection attempt while keeping its embedded node available.
+func (n *Network) Release(client *Client) {
+	if client.routes != nil {
+		client.Close()
+		return
+	}
+	n.mu.Lock()
+	owned := n.client == client
+	n.mu.Unlock()
+	if !owned {
+		client.Close()
+	}
+}
+
+func (n *Network) Close() { n.close(false) }
+
+func (n *Network) Destroy() { n.close(true) }
+
+func (n *Network) close(permanent bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.closed = n.closed || permanent
+	if n.client != nil {
+		n.client.Close()
+		n.client = nil
+	}
+}
+
 type Client struct {
 	routes         *remoteRoutes
 	mu             sync.RWMutex
 	server         *tsnet.Server
+	monitor        *netmon.Monitor
 	http           *http.Client
 	checkHTTP      *http.Client
 	ctx            context.Context
@@ -158,11 +246,16 @@ func NewEnrolledClient(stateDir, authKey string) (*Client, error) {
 
 // NewTestClient 的目的地址必须是回环控制面；产品界面不暴露这个入口。
 func NewTestClient(stateDir, control string) (*Client, error) {
-	u, err := url.Parse(control)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if !validTestControl(control) {
 		return nil, errors.New("invalid test control")
 	}
 	return newClient(stateDir, control)
+}
+
+func validTestControl(control string) bool {
+	u, err := url.Parse(control)
+	return err == nil && u.Scheme == "http" && u.Hostname() == "127.0.0.1" &&
+		u.Port() != "" && u.Path == "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
 func prepareStateDir(stateDir string) error {
@@ -197,9 +290,15 @@ func startClient(stateDir, control, authKey string) (*Client, error) {
 		_ = server.Close()
 		return nil, errors.New("network start failed")
 	}
+	monitor := server.Sys().NetMon.Get()
+	interfaceMu.Lock()
+	monitors[monitor] = struct{}{}
+	interfaceMu.Unlock()
+	// A path may have changed between the initial interface read and registration.
+	monitor.Poll()
 	transport := &http.Transport{Proxy: nil, DialContext: server.Dial, MaxIdleConns: 32, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 12 * time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Client{server: server, ctx: ctx, cancel: cancel, http: &http.Client{Transport: transport, Timeout: 15 * time.Second,
+	return &Client{server: server, monitor: monitor, ctx: ctx, cancel: cancel, http: &http.Client{Transport: transport, Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -238,7 +337,7 @@ func (c *Client) statusContext(parent context.Context) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	status, err := local.Status(ctx)
+	status, err := local.StatusWithoutPeers(ctx)
 	if err != nil {
 		return "", errors.New("network status failed")
 	}
@@ -248,6 +347,60 @@ func (c *Client) statusContext(parent context.Context) (string, error) {
 		Addresses []netip.Addr `json:"addresses"`
 	}{status.BackendState, status.AuthURL, status.TailscaleIPs})
 	return string(data), err
+}
+
+// StatusWait is one cancellable readiness request for the Android UI.
+type StatusWait struct {
+	client *Client
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (c *Client) NewStatusWait(timeoutMillis int64) *StatusWait {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMillis)*time.Millisecond)
+	return &StatusWait{client: c, ctx: ctx, cancel: cancel}
+}
+
+func (w *StatusWait) Result() (string, error) {
+	defer w.Close()
+	return w.client.waitStatus(w.ctx)
+}
+
+func (w *StatusWait) Close() { w.cancel() }
+
+func (c *Client) waitStatus(ctx context.Context) (string, error) {
+	c.mu.RLock()
+	server := c.server
+	c.mu.RUnlock()
+	if server == nil {
+		return "", errors.New("network closed")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	local, err := server.LocalClient()
+	if err != nil {
+		return "", err
+	}
+	watcher, err := local.WatchIPNBus(ctx, ipn.NotifyInitialState)
+	if err != nil {
+		return "", err
+	}
+	defer watcher.Close()
+	for {
+		event, err := watcher.Next()
+		if err != nil {
+			return "", err
+		}
+		if event.ErrMessage != nil {
+			return "", errors.New("network start failed")
+		}
+		if event.State != nil && (*event.State == ipn.Running || *event.State == ipn.NeedsMachineAuth) ||
+			event.BrowseToURL != nil && *event.BrowseToURL != "" {
+			return c.statusContext(ctx)
+		}
+	}
 }
 
 func validEndpoint(endpoint string) bool {
@@ -383,7 +536,7 @@ func (c *Client) Close() {
 		return
 	}
 	c.mu.Lock()
-	server, client := c.server, c.http
+	server, client, monitor := c.server, c.http, c.monitor
 	checkClient := c.checkHTTP
 	c.checkHTTP = nil
 	web := c.web
@@ -403,6 +556,9 @@ func (c *Client) Close() {
 		checkClient.CloseIdleConnections()
 	}
 	if server != nil {
+		interfaceMu.Lock()
+		delete(monitors, monitor)
+		interfaceMu.Unlock()
 		_ = server.Close()
 	}
 }

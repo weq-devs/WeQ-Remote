@@ -495,10 +495,12 @@ struct RemoteAPI {
     let endpoint: URL
     let session: URLSession
     var deviceInfo: RemoteDeviceInfo? = nil
+    var embeddedAPI: URL? = nil
 
     func request<T: Decodable>(_ path: String, method: String = "GET", token: String? = nil,
                                body: [String: String]? = nil, timeout: TimeInterval = 12) async throws -> T {
-        var request = URLRequest(url: endpoint.appendingPathComponent(path))
+        var request = URLRequest(url: (embeddedAPI ?? endpoint).appendingPathComponent(path))
+        if embeddedAPI != nil { request.setValue(endpoint.absoluteString, forHTTPHeaderField: "X-WeQ-Tailnet-Endpoint") }
         request.httpMethod = method
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -520,6 +522,9 @@ struct RemoteAPI {
             throw error
         }
         guard let response = response as? HTTPURLResponse else { throw RemoteError.response }
+        if embeddedAPI != nil, response.value(forHTTPHeaderField: "X-WeQ-Local-Transport-Error") == "1" {
+            throw RemoteError.network
+        }
         if response.statusCode == 401 { throw RemoteError.unauthorized }
         guard (200..<300).contains(response.statusCode) else { throw RemoteError.http(response.statusCode) }
         var data = Data()

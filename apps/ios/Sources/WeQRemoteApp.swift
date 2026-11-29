@@ -31,7 +31,6 @@ struct WeQRemoteApp: App {
                     guard !Task.isCancelled else { return }
                     if scenePhase == .background {
                         model.suspend()
-                        if model.webSession == nil && !model.pairingInProgress { await network.stop(disable: false) }
                     } else if scenePhase == .active {
                         model.resumePairing()
                         while !Task.isCancelled {
@@ -255,7 +254,7 @@ struct RemoteView: View {
             message: { Text("可在系统设置中允许相机访问，或粘贴电脑的配对链接。") }
         .alert("删除电脑？", isPresented: $confirmingDelete) {
             Button("取消", role: .cancel) {}
-            Button("删除电脑", role: .destructive) { model.forget(); Task { await network.stop() } }
+            Button("删除电脑", role: .destructive) { model.forget() }
         } message: { Text("将清除本机保存的电脑连接，下次需要重新扫码并在电脑上批准。电脑上的设备授权不会撤销。") }
     }
 
@@ -581,7 +580,6 @@ struct RemoteView: View {
         pairingTask?.cancel()
         if model.rememberedComputer {
             model.disconnect()
-            await network.stop()
         } else { model.preparePairing() }
         let allowed = await AVCaptureDevice.requestAccess(for: .video)
         if allowed && DataScannerViewController.isSupported && DataScannerViewController.isAvailable { scanning = true }
