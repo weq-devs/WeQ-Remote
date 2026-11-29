@@ -390,9 +390,12 @@ final class RemoteModel: ObservableObject {
             try Task.checkCancellation()
             guard generation == revision else { throw CancellationError() }
             await network.refresh()
+            if network.connected { break }
             if network.loginURL != nil { throw RemoteError.enrollment }
             try await Task.sleep(for: .milliseconds(500))
         }
+        try Task.checkCancellation()
+        guard generation == revision else { throw CancellationError() }
         return try await network.session(timeout: timeout)
     }
 
@@ -747,7 +750,6 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
-            if api.endpoint.scheme == "http" { await network.refresh() }
             let requestMillis: Int
             let status: ComputerStatus
             if let verified, verified.api.endpoint == api.endpoint, let value = verified.status, let probed = verified.latencyMillis {
@@ -772,6 +774,12 @@ final class RemoteModel: ObservableObject {
             code = nil
             message = "电脑在线"
             failure = nil
+            if api.endpoint.scheme == "http" {
+                Task { [weak self] in
+                    guard let self, generation == self.revision else { return }
+                    await self.network.refresh()
+                }
+            }
         } catch is CancellationError {} catch {
             if generation == revision, !Task.isCancelled {
                 connectionFailed()

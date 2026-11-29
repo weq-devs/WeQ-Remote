@@ -16,6 +16,138 @@ import (
 	"time"
 )
 
+func TestOnlineAccountStartupUsesOnlyConfirmedWorkspaceDocument(t *testing.T) {
+	if err := SetWebCacheDirectory(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ClearWebCache()
+		sharedWebAssets.Lock()
+		sharedWebAssets.directory = ""
+		sharedWebAssets.Unlock()
+	})
+	token, secret := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	const localDocument = "<html><head></head><body>local workspace</body></html>"
+	const workspacePath = "/_weq/account/target/00000000-0000-0000-0000-000000000001/"
+	release := fmt.Sprintf("%x", sha256.Sum256([]byte(localDocument)))
+	cache := releaseDirectory(token)
+	if err := os.MkdirAll(filepath.Join(cache, release), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{"current": release, filepath.Join(release, "index.html"): localDocument} {
+		if err := os.WriteFile(filepath.Join(cache, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var upstreamEntry, upstreamDocument atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("missing upstream authorization")
+		}
+		switch r.URL.Path {
+		case accountEntryPath:
+			upstreamEntry.Add(1)
+		case accountResumePath:
+			want := release
+			if r.URL.Query().Get("resume") != "1" {
+				want = ""
+			}
+			if got := r.Header.Get(cachedWorkspaceHeader); got != want {
+				t.Errorf("workspace offer = %q, want %q", got, want)
+			}
+			switch r.URL.Query().Get("last") {
+			case "granted":
+				w.Header().Set(cachedWorkspaceHeader, release)
+			case "different-build":
+				w.Header().Set(cachedWorkspaceHeader, strings.Repeat("c", 64))
+			case "unavailable":
+				http.Error(w, "unavailable", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Location", workspacePath)
+			w.WriteHeader(http.StatusSeeOther)
+		case workspacePath:
+			upstreamDocument.Add(1)
+			_, _ = io.WriteString(w, "live workspace")
+		case workspacePath + "trpc/startup.snapshot":
+			_, _ = io.WriteString(w, "live snapshot")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway, err := Open(token, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	get := func(path, cookie string, wantStatus int) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, gateway.Origin()+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(&http.Cookie{Name: "weq_remote_local", Value: cookie})
+		req.Header.Set(cachedWorkspaceHeader, strings.Repeat("d", 64))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != wantStatus || resp.Header.Get(cachedWorkspaceHeader) != "" {
+			t.Fatalf("%s: status=%d, headers=%v, body=%s", path, resp.StatusCode, resp.Header, data)
+		}
+		return string(data)
+	}
+	get(accountEntryPath, secret, http.StatusServiceUnavailable)
+	gateway.AttachStartup(target, &http.Transport{}, release)
+	get(accountEntryPath, strings.Repeat("c", 64), http.StatusForbidden)
+	if html := get(accountEntryPath, secret, http.StatusOK); !strings.Contains(html, accountEntryScript) || upstreamEntry.Load() != 0 {
+		t.Fatalf("entry did not come from the loopback gateway: %s", html)
+	}
+	// 工作区只可在本轮账号确认的精确文档请求中复用，其他请求继续由电脑处理。
+	get(workspacePath, secret, http.StatusOK)
+	for _, selection := range []string{"legacy", "different-build", "unavailable"} {
+		status := http.StatusSeeOther
+		if selection == "unavailable" {
+			status = http.StatusForbidden
+		}
+		get(accountResumePath+"?resume=1&last="+selection, secret, status)
+		if body := get(workspacePath, secret, http.StatusOK); body != "live workspace" {
+			t.Fatalf("%s selection unexpectedly reused cached HTML: %s", selection, body)
+		}
+	}
+	before := upstreamDocument.Load()
+	get(accountResumePath+"?resume=1&last=granted", secret, http.StatusSeeOther)
+	get("/_weq/account/target/00000000-0000-0000-0000-000000000002/", secret, http.StatusNotFound)
+	if html := get(workspacePath, secret, http.StatusOK); !strings.Contains(html, "local workspace") || upstreamDocument.Load() != before {
+		t.Fatalf("confirmed workspace was requested from the computer: %s", html)
+	}
+	if body := get(workspacePath+"trpc/startup.snapshot", secret, http.StatusOK); body != "live snapshot" {
+		t.Fatalf("workspace snapshot did not use upstream account route: %s", body)
+	}
+	if body := get(workspacePath, secret, http.StatusOK); body != "live workspace" {
+		t.Fatalf("redirect authorization was reused: %s", body)
+	}
+	get(accountResumePath+"?resume=1&last=granted", secret, http.StatusSeeOther)
+	if err := os.Remove(filepath.Join(cache, release, "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	if body := get(workspacePath, secret, http.StatusOK); body != "live workspace" {
+		t.Fatalf("missing cached HTML did not fall back: %s", body)
+	}
+}
+
 func TestReleaseStartsOfflineAndSwitchesOnlyAfterCompleteUpdate(t *testing.T) {
 	if err := SetWebCacheDirectory(t.TempDir()); err != nil {
 		t.Fatal(err)

@@ -97,7 +97,7 @@ func (g *Gateway) serveRelease(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	case version == "":
 		return false
-	case path == "/":
+	case path == "/" || g.takeWorkspaceDocument(r, version):
 		path = "/index.html"
 	case !releaseAsset(path):
 		return false
@@ -130,6 +130,13 @@ func (g *Gateway) serveRelease(w http.ResponseWriter, r *http.Request) bool {
 	if err != nil {
 		return false
 	}
+	var document []byte
+	if path == "/index.html" {
+		document, err = io.ReadAll(io.LimitReader(file, 2<<20))
+		if err != nil {
+			return false
+		}
+	}
 	g.secure(w.Header())
 	w.Header().Set("Server-Timing", `weq-remote-source;desc="cache"`)
 	media := mime.TypeByExtension(filepath.Ext(path))
@@ -147,12 +154,7 @@ func (g *Gateway) serveRelease(w http.ResponseWriter, r *http.Request) bool {
 		// 版本号随当前文档一起发布，避免更新完成早于网页脚本初始化时漏掉切换。
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		http.SetCookie(w, &http.Cookie{Name: releaseCookie, Value: version, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-		body, err := io.ReadAll(io.LimitReader(file, 2<<20))
-		if err != nil {
-			http.Error(w, "Web cache unavailable", 500)
-			return true
-		}
-		body = []byte(strings.Replace(string(body), "<head>", `<head><meta name="weq-local-web-release" content="`+version+`">`, 1))
+		body := []byte(strings.Replace(string(document), "<head>", `<head><meta name="weq-local-web-release" content="`+version+`">`, 1))
 		if r.Method != http.MethodHead {
 			_, _ = w.Write(body)
 		}

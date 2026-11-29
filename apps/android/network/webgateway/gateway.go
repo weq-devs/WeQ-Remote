@@ -45,7 +45,8 @@ type Gateway struct {
 	lastUpstreamRelease string
 	lastReleaseCheck    time.Time
 	workspaceSeen       atomic.Bool
-	waitingWorkspace    bool // protected by releaseMu
+	workspaceDocument   workspaceDocument // protected by mu
+	waitingWorkspace    bool              // protected by releaseMu
 }
 
 func Open(token, secret string) (*Gateway, error) {
@@ -112,6 +113,7 @@ func (g *Gateway) detachLocked() {
 	g.proxy = nil
 	g.target = nil
 	g.upstreamRelease = ""
+	g.workspaceDocument = workspaceDocument{}
 	if g.code != nil {
 		g.code.transfers.cancel()
 		g.code = nil
@@ -158,6 +160,7 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 	}
 	g.detachLocked()
 	g.routeDone = make(chan struct{})
+	routeDone := g.routeDone
 	g.base = base
 	if base != nil {
 		g.assets = base.Clone()
@@ -167,6 +170,7 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 	g.code.transfers = newWebAssetTransfers(g.code)
 	proxy.Transport = g.code
 	proxy.ModifyResponse = func(response *http.Response) error {
+		g.confirmWorkspaceDocument(response, routeDone)
 		if g.cache != nil {
 			g.cache.captureMedia(response)
 		}
@@ -178,6 +182,7 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 		director(r)
 		r.Host = target.Host
 		r.Header.Set("Authorization", "Bearer "+g.token)
+		g.offerWorkspaceDocument(r, routeDone)
 		for _, name := range []string{"Origin", "Referer", "X-Forwarded-For", "Forwarded", "Proxy-Authorization"} {
 			r.Header.Del(name)
 		}
@@ -243,6 +248,10 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 	proxy := g.proxy
 	stable := g.upstreamRelease != ""
 	g.mu.Unlock()
+	if proxy != nil && r.Method == http.MethodGet && r.URL.Path == accountEntryPath && r.URL.RawQuery == "" {
+		serveAccountEntry(w)
+		return
+	}
 	// Dev HMR query variants must reach the running Vite server.
 	if (proxy == nil || stable || r.URL.RawQuery == "" || r.URL.Path == "/" || r.URL.Path == updatePath) && g.serveRelease(w, r) {
 		return
