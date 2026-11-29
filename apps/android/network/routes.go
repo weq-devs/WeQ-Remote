@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,10 +16,13 @@ type remoteRoutes struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	endpoints []string
+	entry     string
+	pin       string
 	open      func(context.Context, string) (*Client, error)
 	active    *Client
 	endpoint  string
 	clients   map[string]*Client
+	embedded  *Client
 	closed    bool
 	// 已配对设备恢复连接时，选路探测直接读取鉴权状态，结果留给首次状态请求复用。
 	probeToken string
@@ -44,14 +49,14 @@ func NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token s
 	if err := json.Unmarshal([]byte(rawEndpoints), &endpoints); len(rawEndpoints) > 4096 || err != nil || !validRoutes(endpoints, fingerprint) {
 		return nil, errors.New("invalid connection routes")
 	}
-	var embedded *Client
+	routes := &remoteRoutes{endpoints: endpoints, pin: fingerprint, clients: make(map[string]*Client), probeToken: token}
 	openEmbedded := func(ctx context.Context) (*Client, error) {
 		var err error
-		if embedded == nil {
+		if routes.embedded == nil {
 			if authKey != "" {
-				embedded, err = NewEnrolledClient(stateDir, authKey)
+				routes.embedded, err = NewEnrolledClient(stateDir, authKey)
 			} else {
-				embedded, err = NewClient(stateDir)
+				routes.embedded, err = NewClient(stateDir)
 			}
 		}
 		if err != nil {
@@ -59,14 +64,14 @@ func NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token s
 		}
 		deadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(deadline) {
-			raw, err := embedded.statusContext(ctx)
+			raw, err := routes.embedded.statusContext(ctx)
 			var status struct {
 				State    string `json:"state"`
 				LoginURL string `json:"loginURL"`
 			}
 			if err == nil && json.Unmarshal([]byte(raw), &status) == nil {
 				if status.State == "Running" {
-					return embedded, nil
+					return routes.embedded, nil
 				}
 				if status.LoginURL != "" || status.State == "NeedsMachineAuth" {
 					break
@@ -74,11 +79,11 @@ func NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token s
 			}
 			select {
 			case <-ctx.Done():
-				return embedded, ctx.Err()
+				return nil, ctx.Err()
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
-		return embedded, errors.New("Tailscale 入网未完成，请重新生成包含 Key 的配对码")
+		return nil, errors.New("Tailscale 入网未完成，请重新生成包含 Key 的配对码")
 	}
 	if authKey != "" {
 		if !authKeyPattern.MatchString(authKey) {
@@ -94,11 +99,10 @@ func NewPendingMultiClient(stateDir, rawEndpoints, fingerprint, authKey, token s
 			return nil, errors.New("missing embedded connection route")
 		}
 	}
-	routes := &remoteRoutes{endpoints: endpoints, clients: make(map[string]*Client), probeToken: token}
 	routes.ctx, routes.cancel = context.WithCancel(context.Background())
 	routes.open = func(ctx context.Context, endpoint string) (*Client, error) {
 		if strings.HasPrefix(endpoint, "https:") {
-			return NewDirectClient(endpoint, fingerprint)
+			return NewDirectClient(endpoint, routes.pin)
 		}
 		return openEmbedded(ctx)
 	}
@@ -120,12 +124,75 @@ func validRoutes(endpoints []string, fingerprint string) bool {
 	}
 	seen := make(map[string]bool)
 	for _, endpoint := range endpoints {
-		if seen[endpoint] || !(validDirectEndpoint(endpoint) || validEndpoint(endpoint)) {
+		if seen[endpoint] || !(validEndpoint(endpoint) || validDirectEndpoint(endpoint)) {
 			return false
 		}
 		seen[endpoint] = true
 	}
 	return true
+}
+
+type routeCatalog struct {
+	Endpoints []string `json:"endpoints"`
+	Pin       string   `json:"fingerprint"`
+}
+
+func updatedRoutes(raw, active, knownPin string, allowsEmbedded bool) (routeCatalog, bool) {
+	var catalog routeCatalog
+	if len(raw) > 4096 || json.Unmarshal([]byte(raw), &catalog) != nil || catalog.Endpoints == nil ||
+		!hexCredential(catalog.Pin) || (knownPin != "" && catalog.Pin != knownPin) ||
+		(len(catalog.Endpoints) > 0 && !validRoutes(catalog.Endpoints, catalog.Pin)) ||
+		!(validDirectEndpoint(active) || validEndpoint(active)) {
+		return routeCatalog{}, false
+	}
+	routes := catalog.Endpoints[:0]
+	activeListed := false
+	for _, endpoint := range catalog.Endpoints {
+		if allowsEmbedded || !validEndpoint(endpoint) {
+			routes = append(routes, endpoint)
+			activeListed = activeListed || active == endpoint
+		}
+	}
+	if !activeListed {
+		if len(routes) == 8 {
+			routes = routes[:7]
+		}
+		routes = append(routes, active)
+	}
+	catalog.Endpoints = routes
+	return catalog, true
+}
+
+// RefreshRoutes 应用已通过鉴权的状态响应。调用方的原始入口保持有效，供网页网关与状态请求使用。
+func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded bool) string {
+	if r := c.routes; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed || endpoint != r.entry || r.active == nil {
+			return ""
+		}
+		endpoint, pin = r.endpoint, r.pin
+		if hexCredential(token) {
+			r.probeToken = token
+		}
+	}
+	catalog, ok := updatedRoutes(raw, endpoint, pin, allowsEmbedded)
+	if !ok {
+		return ""
+	}
+	if r := c.routes; r != nil {
+		r.endpoints, r.pin = catalog.Endpoints, catalog.Pin
+		for address, client := range r.clients {
+			if !slices.Contains(r.endpoints, address) {
+				delete(r.clients, address)
+				if client != r.embedded && client != r.active {
+					client.Close()
+				}
+			}
+		}
+	}
+	data, _ := json.Marshal(catalog)
+	return string(data)
 }
 
 func (r *remoteRoutes) selectRoute() error {
@@ -140,10 +207,13 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 	if r.closed {
 		return errors.New("connection closed")
 	}
+	if r.entry == "" {
+		r.entry = r.endpoints[0]
+	}
 	type candidate struct {
 		endpoint string
 		client   *Client
-		index    int
+		delay    time.Duration
 	}
 	type outcome struct {
 		candidate
@@ -155,11 +225,18 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 	defer cancel()
 	var workers [][]candidate
 	var embedded []candidate
-	for index, endpoint := range r.endpoints {
-		entry := candidate{endpoint, r.clients[endpoint], index}
+	var lanDelay, systemDelay time.Duration
+	for _, endpoint := range r.endpoints {
+		entry := candidate{endpoint: endpoint, client: r.clients[endpoint]}
 		if strings.HasPrefix(endpoint, "http:") {
 			embedded = append(embedded, entry)
 		} else {
+			address, _ := url.Parse(endpoint)
+			if strings.HasPrefix(address.Hostname(), "100.") {
+				entry.delay, systemDelay = systemDelay, systemDelay+150*time.Millisecond
+			} else {
+				entry.delay, lanDelay = lanDelay, lanDelay+150*time.Millisecond
+			}
 			workers = append(workers, []candidate{entry})
 		}
 	}
@@ -168,15 +245,17 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 	}
 	results := make(chan outcome, len(r.endpoints))
 	var pending sync.WaitGroup
-	// 内嵌路径共用一个 worker，其他地址错峰探测；只读探测不消费邀请。
+	// 各种连接方式同时启动；同类 HTTPS 备用地址错峰，内嵌路径共用一个 worker。
 	for _, worker := range workers {
 		pending.Add(1)
 		go func(entries []candidate) {
 			defer pending.Done()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Duration(entries[0].index) * 150 * time.Millisecond):
+			if delay := entries[0].delay; delay > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
 			}
 			for _, entry := range entries {
 				if ctx.Err() != nil {
@@ -198,7 +277,7 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 				raw, err := entry.client.requestContext(ctx, entry.endpoint, path, "GET", token, "")
 				if err != nil {
 					var failure *remoteTransportError
-					fatal := !(errors.As(err, &failure) && failure.retry)
+					fatal := !errors.Is(err, errPinnedCertificate) && !(errors.As(err, &failure) && failure.retry)
 					results <- outcome{candidate: entry, err: err, fatal: fatal}
 					if fatal {
 						return
@@ -262,6 +341,8 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 			failure = result.err
 			decided = true
 			cancel()
+		} else if errors.Is(result.err, errPinnedCertificate) {
+			failure = result.err
 		}
 	}
 	if winner == nil {
@@ -277,7 +358,7 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 func (r *remoteRoutes) checkConnection(ctx context.Context, endpoint, token string, recoverRoutes bool) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || endpoint != r.endpoints[0] || r.active == nil {
+	if r.closed || endpoint != r.entry || r.active == nil {
 		return "", errors.New("invalid connection")
 	}
 	if recoverRoutes {
@@ -294,7 +375,7 @@ func (r *remoteRoutes) checkConnection(ctx context.Context, endpoint, token stri
 func (r *remoteRoutes) request(endpoint, path, method, token, body string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || endpoint != r.endpoints[0] || r.active == nil {
+	if r.closed || endpoint != r.entry || r.active == nil {
 		return "", errors.New("invalid connection")
 	}
 	if cached, ok := r.takeProbe(path, method); ok {
@@ -307,7 +388,7 @@ func (r *remoteRoutes) request(endpoint, path, method, token, body string) (stri
 	result, err := r.active.requestContext(parent, r.endpoint, path, method, token, body)
 	// POST 可能已到达电脑，不能在另一条路径重发消费一次性邀请。
 	var failure *remoteTransportError
-	if err != nil && method == "GET" && errors.As(err, &failure) && failure.retry {
+	if err != nil && method == "GET" && (errors.Is(err, errPinnedCertificate) || (errors.As(err, &failure) && failure.retry)) {
 		if err = r.selectRoute(); err == nil {
 			if cached, ok := r.takeProbe(path, method); ok {
 				return cached, nil
@@ -334,7 +415,7 @@ func (r *remoteRoutes) takeProbe(path, method string) (string, bool) {
 func (r *remoteRoutes) openWeb(endpoint, token, secret string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || endpoint != r.endpoints[0] || r.active == nil {
+	if r.closed || endpoint != r.entry || r.active == nil {
 		return "", errors.New("invalid connection")
 	}
 	return r.active.OpenWeb(r.endpoint, token, secret)
@@ -365,7 +446,12 @@ func (r *remoteRoutes) close() {
 	defer r.mu.Unlock()
 	r.closed = true
 	for _, client := range r.clients {
-		client.Close()
+		if client != r.embedded {
+			client.Close()
+		}
+	}
+	if r.embedded != nil {
+		r.embedded.Close()
 	}
 	r.clients = nil
 	r.active = nil

@@ -56,7 +56,7 @@ func (c *Client) attachWebRelease(g *WebGateway, endpoint, version string, start
 		r := c.routes
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.closed || endpoint != r.endpoints[0] || r.active == nil {
+		if r.closed || endpoint != r.entry || r.active == nil {
 			return errors.New("invalid connection")
 		}
 		return r.active.attachWebRelease(g, r.endpoint, version, startup)

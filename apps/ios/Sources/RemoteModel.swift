@@ -73,6 +73,7 @@ final class RemoteModel: ObservableObject {
     private var fingerprint: String?
     private var endpoints: [URL]?
     private var routeFingerprint: String?
+    private var allowsEmbedded = false
     private var reconnectPaused = false
     private var probingSessions: [UUID: URLSession] = [:]
     private var healthMonitorID: UUID?
@@ -372,6 +373,7 @@ final class RemoteModel: ObservableObject {
             let selection = try await selectConnection(saved.endpoints ?? [saved.endpoint], pin: saved.routeFingerprint ?? saved.fingerprint, probe: restoreProbe(for: saved.endpoints), token: saved.token)
             guard generation == revision else { selection.api.session.invalidateAndCancel(); return }
             endpoints = saved.endpoints; routeFingerprint = saved.routeFingerprint
+            allowsEmbedded = saved.canUseEmbedded
             fingerprint = selection.api.endpoint.scheme == "https" ? saved.routeFingerprint ?? saved.fingerprint : nil
             api = selection.api
             credential = try DeviceCredential(token: saved.token)
@@ -413,16 +415,11 @@ final class RemoteModel: ObservableObject {
         return try await network.session(timeout: timeout)
     }
 
-    private func selectConnection(_ endpoints: [URL], pin: String?, probe: RemoteProbe, token: String? = nil, invitation: PairingInvitation? = nil, timeout: TimeInterval? = nil) async throws -> RemoteSelection {
+    private func selectConnection(_ endpoints: [URL], pin: String?, probe: RemoteProbe, token: String? = nil, timeout: TimeInterval? = nil) async throws -> RemoteSelection {
         let generation = revision
-        var enrolled = false
         let (_, selected) = try await selectRemoteRoute(endpoints, discard: { $0.api.session.invalidateAndCancel() }) { endpoint in
             try Task.checkCancellation()
             guard generation == self.revision else { throw CancellationError() }
-            if !enrolled, invitation?.isMultiRoute == true, endpoint.scheme == "http", let authKey = invitation?.authKey, let expiresAt = invitation?.expiresAt {
-                try await self.network.enroll(authKey: authKey, expiresAt: expiresAt)
-                enrolled = true
-            }
             let session = try await self.connectionSession(endpoint: endpoint, fingerprint: endpoint.scheme == "https" ? pin : nil, timeout: timeout)
             let probeID = UUID()
             self.probingSessions[probeID] = session
@@ -612,7 +609,7 @@ final class RemoteModel: ObservableObject {
             let invitation = try PairingInvitation(invitationText)
             invitationText = ""
             if invitation.fingerprint != nil && !invitation.isMultiRoute { await network.stop() }
-            if let authKey = invitation.authKey, !invitation.isMultiRoute {
+            if let authKey = invitation.authKey {
                 guard !testMode, let expiresAt = invitation.expiresAt else { throw RemoteError.enrollment }
                 invitationText = ""
                 message = "正在入网"
@@ -621,7 +618,7 @@ final class RemoteModel: ObservableObject {
             }
             let selection: RemoteSelection
             if let testEndpoint { selection = RemoteSelection(api: RemoteAPI(endpoint: testEndpoint, session: URLSession(configuration: EmbeddedNetwork.configuration(), delegate: NoRedirectDelegate(), delegateQueue: nil), deviceInfo: deviceInfo), status: nil, latencyMillis: nil) }
-            else { selection = try await selectConnection(invitation.endpoints, pin: invitation.fingerprint, probe: invitation.isMultiRoute ? .hello : .none, invitation: invitation) }
+            else { selection = try await selectConnection(invitation.endpoints, pin: invitation.fingerprint, probe: invitation.isMultiRoute ? .hello : .none) }
             let newAPI = selection.api
             let session = newAPI.session
             let token = try DeviceCredential()
@@ -644,6 +641,7 @@ final class RemoteModel: ObservableObject {
             fingerprint = newAPI.endpoint.scheme == "https" ? invitation.fingerprint : nil
             endpoints = invitation.isMultiRoute ? invitation.endpoints : nil
             routeFingerprint = invitation.isMultiRoute ? invitation.fingerprint : nil
+            allowsEmbedded = invitation.endpoints.contains(where: PairingInvitation.isTailnetEndpoint)
             computerAddress = newAPI.endpoint.host
             invitationText = ""
             code = claim.code
@@ -686,6 +684,7 @@ final class RemoteModel: ObservableObject {
             credential = try DeviceCredential(token: updated.token)
             endpoints = updated.endpoints
             routeFingerprint = updated.routeFingerprint
+            allowsEmbedded = updated.canUseEmbedded
             fingerprint = updated.fingerprint
             computerAddress = updated.endpoint.host
             paired = true
@@ -766,6 +765,20 @@ final class RemoteModel: ObservableObject {
         catch { throw RemoteWebStartupError.load(error) }
     }
 
+    private func refreshConnectionRoutes(_ catalog: RemoteConnectionRoutes?, active: URL, token: String) {
+        guard rememberedComputer, !testMode,
+              EmbeddedNetwork.integrationControl == nil || ProcessInfo.processInfo.arguments.contains("--remote-keep-credential"),
+              let catalog,
+              let routes = catalog.updatedEndpoints(active: active, knownPin: routeFingerprint ?? fingerprint, allowsEmbedded: allowsEmbedded),
+              endpoints != routes || routeFingerprint != catalog.fingerprint else { return }
+        let updated = SavedConnection(endpoint: active, token: token,
+                                      fingerprint: active.scheme == "https" ? catalog.fingerprint : nil,
+                                      endpoints: routes, routeFingerprint: catalog.fingerprint, allowsEmbedded: allowsEmbedded)
+        do { try updated.save() } catch { return }
+        endpoints = routes
+        routeFingerprint = catalog.fingerprint
+    }
+
     // verified 为选路阶段已完成的鉴权状态读取；同一条入口直接沿用，避免连接时重复核验。
     private func refresh(verified: RemoteSelection?) async {
         if webReady, verified == nil { await refreshLiveConnection(); return }
@@ -789,6 +802,7 @@ final class RemoteModel: ObservableObject {
             guard generation == revision, !Task.isCancelled else { return }
             checkedAt = Date()
             acceptThemeAccent(status)
+            refreshConnectionRoutes(status.connectionRoutes, active: api.endpoint, token: credential.token)
             try await prepareWeb(api: api, token: credential.token, pin: fingerprint, status: status, generation: generation)
             guard generation == revision, failure?.kind.retriesWeb != true else { return }
             latency = requestMillis
@@ -822,6 +836,7 @@ final class RemoteModel: ObservableObject {
                         api.session.invalidateAndCancel(); self.api = replacement.api
                         adopted = true
                         fingerprint = pin; computerAddress = replacement.api.endpoint.host
+                        refreshConnectionRoutes(replacement.status?.connectionRoutes, active: replacement.api.endpoint, token: credential.token)
                         latency = replacement.latencyMillis; connected = true; message = "电脑在线"; failure = nil
                         health.succeeded(at: Date(), latency: replacement.latencyMillis)
                         scheduleConnectionWarning()
@@ -866,6 +881,7 @@ final class RemoteModel: ObservableObject {
             }
             guard generation == revision, epoch == healthEpoch, !Task.isCancelled else { return }
             acceptThemeAccent(selection.status)
+            refreshConnectionRoutes(selection.status?.connectionRoutes, active: selection.api.endpoint, token: credential.token)
             if selection.api.session !== api.session {
                 api.session.invalidateAndCancel()
                 self.api = selection.api
@@ -895,6 +911,8 @@ final class RemoteModel: ObservableObject {
     private func showConnectionFailure(_ error: Error) {
         if case RemoteError.http(let code) = error {
             failure = .init(kind: .verification, detail: "电脑返回 HTTP \(code)。")
+        } else if case RemoteError.certificate = error {
+            failure = .init(kind: .verification, detail: error.localizedDescription)
         } else if remoteRouteCanRetry(error) {
             failure = .init(kind: .connection, detail: "请确认电脑上的 WeQ 正在运行，且手机能访问电脑。")
         } else {
@@ -948,6 +966,7 @@ final class RemoteModel: ObservableObject {
         credential = nil
         endpoints = nil
         routeFingerprint = nil
+        allowsEmbedded = false
         fingerprint = nil
         connected = false
         paired = false

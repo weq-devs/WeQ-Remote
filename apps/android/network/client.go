@@ -360,7 +360,10 @@ func (c *Client) requestContext(parent context.Context, endpoint, path, method, 
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return "", &remoteTransportError{retry: !errors.Is(err, errPinnedCertificate) && !errors.Is(err, context.Canceled)}
+		if errors.Is(err, errPinnedCertificate) {
+			return "", errPinnedCertificate
+		}
+		return "", &remoteTransportError{retry: !errors.Is(err, context.Canceled)}
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 65537))

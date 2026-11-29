@@ -121,13 +121,22 @@ func TestFastRouteDoesNotWaitForBlackholedFirstAddress(t *testing.T) {
 
 func TestDirectRouteDoesNotWaitForEmbeddedEnrollment(t *testing.T) {
 	embedded, direct := "http://100.64.0.10:7691", "https://192.168.1.8:7691"
-	var canceled atomic.Bool
+	canceled := make(chan struct{})
+	started := make(chan struct{})
 	routes := &remoteRoutes{endpoints: []string{embedded, direct}, clients: make(map[string]*Client)}
 	routes.open = func(ctx context.Context, endpoint string) (*Client, error) {
 		if endpoint == embedded {
+			close(started)
 			<-ctx.Done()
-			canceled.Store(true)
+			close(canceled)
 			return nil, ctx.Err()
+		}
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+			return nil, errors.New("embedded probe did not start concurrently")
 		}
 		clientCtx, cancel := context.WithCancel(context.Background())
 		return &Client{directEndpoint: endpoint, ctx: clientCtx, cancel: cancel, http: &http.Client{Transport: assetRoundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -139,11 +148,55 @@ func TestDirectRouteDoesNotWaitForEmbeddedEnrollment(t *testing.T) {
 	if err := routes.selectRoute(); err != nil {
 		t.Fatal(err)
 	}
-	if routes.endpoint != direct || !canceled.Load() || time.Since(start) >= time.Second {
-		t.Fatal("direct route waited for enrollment or did not cancel its worker")
+	if routes.endpoint != direct || time.Since(start) >= time.Second {
+		t.Fatal("direct route waited for enrollment")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("direct route did not cancel the embedded probe")
 	}
 	if (&Client{routes: routes}).UsesEmbeddedNetwork() {
 		t.Fatal("direct connection must not replace the saved embedded identity")
+	}
+}
+
+func TestAuthenticatedRouteUpdateReplacesStaleAddressesAndRecovers(t *testing.T) {
+	stale, fresh := "https://192.168.1.8:7691", "https://192.168.2.9:7691"
+	system, embedded := "https://100.64.0.10:7692", "http://100.64.0.10:7691"
+	pin, token := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	routes := &remoteRoutes{endpoints: []string{stale, system}, pin: pin, clients: make(map[string]*Client), probeToken: token}
+	systemOffline := false
+	routes.open = func(_ context.Context, endpoint string) (*Client, error) {
+		if endpoint == embedded {
+			return nil, errors.New("system-only pairing started embedded Tailscale")
+		}
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			switch {
+			case endpoint == stale:
+				return nil, errPinnedCertificate
+			case endpoint == system && systemOffline:
+				return nil, errors.New("Tailscale unavailable")
+			default:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true}`)), Header: make(http.Header)}, nil
+			}
+		})}}, nil
+	}
+	defer routes.close()
+	client := &Client{routes: routes}
+	if err := routes.selectRoute(); err != nil || routes.endpoint != system {
+		t.Fatal("stale LAN pin blocked authenticated Tailscale", err)
+	}
+	raw := `{"endpoints":["` + fresh + `","` + embedded + `"],"fingerprint":"` + pin + `"}`
+	if valid := client.RefreshRoutes(stale, token, pin, raw, false); !strings.Contains(valid, fresh) || strings.Contains(valid, embedded) {
+		t.Fatalf("unexpected stored routes: %s", valid)
+	}
+	if client.RefreshRoutes(stale, token, pin, strings.Replace(raw, pin, strings.Repeat("0", 64), 1), false) != "" {
+		t.Fatal("authenticated status replaced the existing pin")
+	}
+	systemOffline = true
+	if _, err := client.CheckConnection(stale, token, 1000, true); err != nil || routes.endpoint != fresh {
+		t.Fatal("recovery did not use the refreshed LAN address", err)
 	}
 }
 
@@ -179,7 +232,7 @@ func TestMultiRouteUsesPinnedTLSBeforeSinglePairPost(t *testing.T) {
 		}
 		err := routes.selectRoute()
 		if badPin {
-			if err == nil {
+			if !errors.Is(err, errPinnedCertificate) {
 				t.Fatal("certificate mismatch must stop route selection")
 			}
 		} else {

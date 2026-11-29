@@ -170,20 +170,54 @@ final class RemoteProtocolTests: XCTestCase {
     }
 
     func testRouteFailoverOnlyRetriesConnectionFailures() async throws {
-        let lan = URL(string: "https://192.168.1.8:7691")!, tailnet = URL(string: "http://100.64.0.10:7691")!
+        let lan = URL(string: "https://192.168.1.8:7691")!, backupLAN = URL(string: "https://192.168.2.8:7691")!
         var visited: [URL] = []
-        let (selected, _) = try await selectRemoteRoute([lan, tailnet]) { endpoint in
+        let (selected, _) = try await selectRemoteRoute([lan, backupLAN]) { endpoint in
             visited.append(endpoint)
             if endpoint == lan { throw URLError(.cannotConnectToHost) }
             return "reachable"
         }
-        XCTAssertEqual(visited, [lan, tailnet]); XCTAssertEqual(selected, tailnet)
+        XCTAssertEqual(visited, [lan, backupLAN]); XCTAssertEqual(selected, backupLAN)
         let rejections: [Error] = [RemoteError.unauthorized, RemoteError.response, CancellationError(), URLError(.serverCertificateUntrusted)]
         for rejection in rejections {
             visited = []
-            do { _ = try await selectRemoteRoute([lan, tailnet]) { endpoint -> String in visited.append(endpoint); throw rejection }; XCTFail("rejection swallowed") }
+            do { _ = try await selectRemoteRoute([lan, backupLAN]) { endpoint -> String in visited.append(endpoint); throw rejection }; XCTFail("rejection swallowed") }
             catch { XCTAssertEqual(visited, [lan]) }
         }
+    }
+
+    @MainActor
+    func testConnectionKindsProbeConcurrentlyAndStalePinDoesNotBlockFallback() async throws {
+        let lan = URL(string: "https://192.168.1.8:7691")!
+        let system = URL(string: "https://100.64.0.10:7692")!
+        let embedded = URL(string: "http://100.64.0.10:7691")!
+        var started = Set<URL>()
+        let (selected, _) = try await withRemoteTimeout(1) {
+            try await selectRemoteRoute([lan, system, embedded]) { endpoint in
+                started.insert(endpoint)
+                while started.count < 3 {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                if endpoint == lan { throw RemoteError.certificate }
+                if endpoint == embedded { try await Task.sleep(for: .seconds(2)) }
+                return "reachable"
+            }
+        }
+        XCTAssertEqual(started, [lan, system, embedded])
+        XCTAssertEqual(selected, system)
+    }
+
+    func testAuthenticatedRouteCatalogAppliesNewAddressesWithExistingTrust() throws {
+        let lan = URL(string: "https://192.168.2.9:7691")!
+        let system = URL(string: "https://100.64.0.10:7692")!
+        let embedded = URL(string: "http://100.64.0.10:7691")!
+        let pin = String(repeating: "f", count: 64)
+        let catalog = RemoteConnectionRoutes(endpoints: [lan, embedded], fingerprint: pin)
+        XCTAssertEqual(catalog.updatedEndpoints(active: system, knownPin: pin, allowsEmbedded: false), [lan, system])
+        XCTAssertEqual(catalog.updatedEndpoints(active: system, knownPin: pin, allowsEmbedded: true), [lan, embedded, system])
+        XCTAssertNil(catalog.updatedEndpoints(active: system, knownPin: String(repeating: "0", count: 64), allowsEmbedded: true))
+        let unsafe = RemoteConnectionRoutes(endpoints: [URL(string: "https://8.8.8.8:443")!], fingerprint: pin)
+        XCTAssertNil(unsafe.updatedEndpoints(active: system, knownPin: pin, allowsEmbedded: true))
     }
 
     func testFastRouteDoesNotWaitForBlackholedFirstAddress() async throws {
@@ -218,10 +252,14 @@ final class RemoteProtocolTests: XCTestCase {
         let first = URL(string: "https://192.168.1.8:7691")!
         let second = URL(string: "https://100.64.0.10:7692")!
         var discarded: [URL] = []
+        var firstStarted = false
         let (selected, _) = try await selectRemoteRoute([first, second], discard: { discarded.append($0) }) { endpoint in
             if endpoint == first {
+                firstStarted = true
                 // 模拟底层 API 完成时恰好遇到取消，仍返回一个已创建的对象。
                 try? await Task.sleep(for: .seconds(45))
+            } else {
+                while !firstStarted { try await Task.sleep(for: .milliseconds(5)) }
             }
             return endpoint
         }

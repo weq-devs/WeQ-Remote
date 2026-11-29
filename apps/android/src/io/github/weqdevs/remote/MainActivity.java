@@ -18,6 +18,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.net.URI;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -56,6 +57,7 @@ public final class MainActivity extends Activity {
     private String loginURL, endpoint, token, claimID;
     private String fingerprint;
     private String connectionRoutes;
+    private boolean allowsEmbedded;
     private boolean restoring;
     private boolean updatingConnection;
     private boolean computerVerified;
@@ -1173,7 +1175,7 @@ public final class MainActivity extends Activity {
         closeWeb();
         generation++;
         pairingInProgress = false; approvalInFlight = false;
-        main.removeCallbacks(approvalPoll); endpoint = null; token = null; fingerprint = null; connectionRoutes = null; claimID = null; paired = false; restoring = false; updatingConnection = false;
+        main.removeCallbacks(approvalPoll); endpoint = null; token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
         computerVerified = false; failure = null; busy = false;
     }
     private void pair() {
@@ -1184,7 +1186,15 @@ public final class MainActivity extends Activity {
             if (rememberedComputer) { updateConnection(link); return; }
             if (link.multiRoute) {
                 if (link.authKey != null && testControl != null) throw new Exception("测试网络不接受正式入网密钥");
-                startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint, link.authKey, "", () -> claim(link)); return;
+                Runnable connect = () -> startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint,
+                    "", link.endpoints.stream().anyMatch(address -> address.startsWith("http://")), () -> claim(link));
+                if (link.authKey == null) connect.run();
+                else {
+                    stopNetwork(true); pairingInProgress = true; enabled = true; enrolling = link;
+                    enrollmentAction = connect; enrollmentDeadline = SystemClock.elapsedRealtime() + 45000;
+                    startNetwork(link.authKey);
+                }
+                return;
             }
             if (link.fingerprint != null) { startDirect(link.endpoint, link.fingerprint, true, () -> claim(link)); return; }
             if (link.authKey != null) {
@@ -1218,7 +1228,7 @@ public final class MainActivity extends Activity {
             } catch (Exception e) { fail(revision, "无法创建连接，请重试。", FailureKind.CONNECTION); }
         });
     }
-    private void startMulti(String routes, String pin, String authKey, String token, Runnable next) {
+    private void startMulti(String routes, String pin, String token, boolean useEmbedded, Runnable next) {
         beginRoute(); pairingInProgress = token.isEmpty(); busy = true; final int revision = generation; render();
         worker.execute(() -> {
             try {
@@ -1227,9 +1237,9 @@ public final class MainActivity extends Activity {
                 go.Seq.setContext(getApplicationContext());
                 Androidnet.setInterfaces(interfaceSnapshot());
                 String base = new java.io.File(getNoBackupFilesDir(), "tailnet").getAbsolutePath();
-                String directory = authKey != null ? Androidnet.authStateDir(base, authKey) : networkDirectory != null ? networkDirectory : base;
+                String directory = networkDirectory != null ? networkDirectory : base;
                 if (revision != generation) return;
-                Client client = Androidnet.newPendingMultiClient(directory, routes, pin, authKey == null ? "" : authKey, token);
+                Client client = Androidnet.newPendingMultiClient(directory, routes, pin, "", token);
                 main.post(() -> {
                     if (revision != generation || hasWebFailure() || !canUseRoute()) { closeClient(client); return; }
                     node = client;
@@ -1239,13 +1249,10 @@ public final class MainActivity extends Activity {
                             boolean embedded = client.usesEmbeddedNetwork();
                             main.post(() -> {
                                 if (revision != generation || hasWebFailure() || !canUseRoute()) return;
-                                if (embedded) {
-                                    networkDirectory = directory;
-                                    if (authKey != null) getPreferences(MODE_PRIVATE).edit().putString("networkState", new java.io.File(directory).getName()).apply();
-                                }
+                                if (embedded) networkDirectory = directory;
                                 connectionRoute = embedded ? "内嵌 Tailscale" : "系统网络（HTTPS）";
                                 networkState.setText(embedded ? "Tailscale：已连接" : "Tailscale：未使用（系统网络）");
-                                fingerprint = pin; connectionRoutes = routes; online = true; busy = false; next.run();
+                                fingerprint = pin; connectionRoutes = routes; allowsEmbedded = useEmbedded; online = true; busy = false; next.run();
                             });
                         } catch (Exception e) { failRoute(revision, e); }
                     });
@@ -1261,10 +1268,12 @@ public final class MainActivity extends Activity {
         if (!credential.matches("[a-f0-9]{64}")) throw new Exception("电脑凭据无效");
         Runnable resume = () -> {
             endpoint = link.endpoint; token = credential; paired = true; restoring = true;
+            allowsEmbedded = link.endpoints.stream().anyMatch(address -> address.startsWith("http://"));
             updatingConnection = true; verify();
         };
         Runnable connect = () -> {
-            if (link.multiRoute) startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint, null, credential, resume);
+            if (link.multiRoute) startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint, credential,
+                link.endpoints.stream().anyMatch(address -> address.startsWith("http://")), resume);
             else if (link.fingerprint != null) startDirect(link.endpoint, link.fingerprint, false, resume);
             else resume.run();
             updatingConnection = true;
@@ -1278,7 +1287,7 @@ public final class MainActivity extends Activity {
         } else if (link.multiRoute || link.fingerprint != null) connect.run();
         else {
             stopNetwork(true); enabled = true;
-            endpoint = link.endpoint; token = credential; paired = true; restoring = true;
+            endpoint = link.endpoint; token = credential; paired = true; restoring = true; allowsEmbedded = true;
             startNetwork();
         }
         updatingConnection = true;
@@ -1333,14 +1342,21 @@ public final class MainActivity extends Activity {
             String address = saved.getString("endpoint"), credential = saved.getString("token"), pin = saved.optString("fingerprint", "");
             if (!credential.matches("[a-f0-9]{64}")) throw new Exception("电脑凭据无效");
             restoring = true;
-            Runnable resume = () -> { endpoint = address; token = credential; paired = true; restoring = true; computerState.setText("正在连接电脑"); verify(); };
             org.json.JSONArray routes = saved.optJSONArray("endpoints");
             if (routes != null) {
                 if (routes.length() == 0 || !address.equals(routes.getString(0))) throw new Exception("电脑地址无效");
-                startMulti(routes.toString(), pin, null, credential, resume);
             }
-            else if (!pin.isEmpty()) startDirect(address, pin, false, resume);
-            else { endpoint = address; token = credential; paired = true; restoring = true; enabled = true; startNetwork(); }
+            else if (pin.isEmpty()) {
+                endpoint = address; token = credential; paired = true; restoring = true; allowsEmbedded = true; enabled = true;
+                startNetwork();
+                return true;
+            } else routes = new org.json.JSONArray().put(address);
+            boolean useEmbedded = address.startsWith("http://");
+            for (int i = 0; i < routes.length(); i++) useEmbedded |= routes.getString(i).startsWith("http://");
+            startMulti(routes.toString(), pin, credential, saved.optBoolean("allowsEmbedded", useEmbedded), () -> {
+                endpoint = address; token = credential; paired = true; restoring = true;
+                computerState.setText("正在连接电脑"); verify();
+            });
             return true;
         } catch (Exception e) {
             if (webView == null) closeWeb();
@@ -1356,6 +1372,7 @@ public final class MainActivity extends Activity {
         }
         try {
             endpoint = link.endpoint; token = Invitation.credential();
+            allowsEmbedded = link.endpoints.stream().anyMatch(address -> address.startsWith("http://"));
             invitation.setText("");
             JSONObject body = new JSONObject().put("invitation", link.secret).put("name", "WeQ Remote Android").put("tokenHash", Invitation.hash(token)).put("scope", "web:access");
             pairingInProgress = true; busy = true; failure = null; render();
@@ -1404,7 +1421,7 @@ public final class MainActivity extends Activity {
                     if (!approved) { scheduleApprovalPoll(); return; }
                     try {
                         if (!BuildConfig.TESTING || fingerprint != null) {
-                            ConnectionStore.save(this, endpoint, token, fingerprint, connectionRoutes);
+                            ConnectionStore.save(this, endpoint, token, fingerprint, connectionRoutes, allowsEmbedded);
                             rememberedComputer = true;
                         }
                         claimID = null; paired = true; computerVerified = true; restoring = true;
@@ -1437,6 +1454,8 @@ public final class MainActivity extends Activity {
         if (node == null || !paired || busy || !visible || hasWebFailure()) return;
         main.removeCallbacks(reconnectPoll);
         final Client client = node; final int revision = generation; final String address = endpoint, credential = token;
+        final String knownPin = fingerprint == null ? "" : fingerprint;
+        final boolean useEmbedded = allowsEmbedded;
         final long timeout = health.requestTimeout();
         final boolean recoverRoutes = health.recovering();
         final boolean liveCheck = webLoaded;
@@ -1457,6 +1476,9 @@ public final class MainActivity extends Activity {
                 String webRelease = status.optString("webRelease", "");
                 String startupPath = WebStartup.onlinePath(status.opt("webAccountEntry"));
                 String themeAccent = ThemeAccent.fromStatus(status.opt("themeAccent"));
+                JSONObject catalog = status.optJSONObject("connectionRoutes");
+                String refreshedRoutes = client.refreshRoutes(address, credential, knownPin, catalog == null ? "" : catalog.toString(), useEmbedded);
+                JSONObject updated = refreshedRoutes.isEmpty() ? null : new JSONObject(refreshedRoutes);
                 if (gateway != null) {
                     client.attachWebRelease(gateway, address, webRelease);
                 }
@@ -1469,9 +1491,10 @@ public final class MainActivity extends Activity {
                     if (hasWebFailure()) return;
                     receiveThemeAccent(themeAccent);
                     computerVerified = true;
-                    if (updatingConnection) {
-                        try { ConnectionStore.save(this, endpoint, credential, fingerprint, connectionRoutes); updatingConnection = false; }
-                        catch (Exception e) { fail(revision, "无法保存新的电脑地址，请重试"); return; }
+                    try {
+                        saveConnectionRoutes(updated, credential);
+                    } catch (Exception e) {
+                        if (updatingConnection) { fail(revision, "无法保存新的电脑地址，请重试"); return; }
                     }
                     busy = false; render();
                     if (visible) {
@@ -1499,6 +1522,19 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+    private void saveConnectionRoutes(JSONObject updated, String credential) throws Exception {
+        if (!rememberedComputer) return;
+        org.json.JSONArray routes = updated == null ? null : updated.getJSONArray("endpoints");
+        String nextRoutes = routes == null ? connectionRoutes : routes.toString();
+        String nextPin = updated == null ? fingerprint : updated.getString("fingerprint");
+        if (updatingConnection || !Objects.equals(connectionRoutes, nextRoutes) || !Objects.equals(fingerprint, nextPin)) {
+            String savedEndpoint = routes == null ? endpoint : routes.getString(0);
+            ConnectionStore.save(this, savedEndpoint, credential, nextPin, nextRoutes, allowsEmbedded);
+            fingerprint = nextPin;
+            connectionRoutes = nextRoutes;
+            updatingConnection = false;
+        }
     }
     private void openWeb(String webRelease, String startupPath) {
         final Client client = node; final int revision = generation;

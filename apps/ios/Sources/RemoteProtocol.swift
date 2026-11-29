@@ -3,13 +3,14 @@ import Foundation
 import Security
 
 enum RemoteError: LocalizedError {
-    case invitation, network, credential, expired, enrollment, unauthorized, response, http(Int)
+    case invitation, network, credential, certificate, expired, enrollment, unauthorized, response, http(Int)
 
     var errorDescription: String? {
         switch self {
         case .invitation: return "配对链接无效，请重新扫描电脑上的二维码。"
         case .network: return "无法连接电脑，请检查电脑是否在线及网络是否可达。"
         case .credential: return "无法生成安全的设备凭据。"
+        case .certificate: return "电脑证书已变化。请核对电脑后扫码更新连接。"
         case .expired: return "电脑确认已超时，请重新生成配对码。"
         case .enrollment: return "入网未完成，请检查 Key 是否已使用、过期或需要管理员批准，再重新生成邀请。"
         case .unauthorized: return "设备未授权或授权已被撤销，请重新配对。"
@@ -133,10 +134,16 @@ struct SavedConnection: Codable {
     let fingerprint: String?
     let endpoints: [URL]?
     let routeFingerprint: String?
+    let allowsEmbedded: Bool?
+    var canUseEmbedded: Bool {
+        allowsEmbedded ?? (endpoints ?? [endpoint]).contains(where: PairingInvitation.isTailnetEndpoint)
+    }
 
-    init(endpoint: URL, token: String, fingerprint: String?, endpoints: [URL]? = nil, routeFingerprint: String? = nil) {
+    init(endpoint: URL, token: String, fingerprint: String?, endpoints: [URL]? = nil,
+         routeFingerprint: String? = nil, allowsEmbedded: Bool? = nil) {
         self.endpoint = endpoint; self.token = token; self.fingerprint = fingerprint
         self.endpoints = endpoints; self.routeFingerprint = routeFingerprint
+        self.allowsEmbedded = allowsEmbedded
     }
 
     func updatingRoutes(from invitation: PairingInvitation, selected endpoint: URL) throws -> SavedConnection {
@@ -186,9 +193,29 @@ struct SavedConnection: Codable {
     static func delete() { SecItemDelete(query as CFDictionary) }
 }
 
+struct RemoteConnectionRoutes: Decodable {
+    let endpoints: [URL]
+    let fingerprint: String
+
+    func updatedEndpoints(active: URL, knownPin: String?, allowsEmbedded: Bool) -> [URL]? {
+        guard knownPin == nil || knownPin == fingerprint,
+              fingerprint.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil,
+              endpoints.count <= 8, Set(endpoints).count == endpoints.count,
+              endpoints.allSatisfy({ PairingInvitation.isDirectEndpoint($0) || PairingInvitation.isTailnetEndpoint($0) }),
+              PairingInvitation.isDirectEndpoint(active) || PairingInvitation.isTailnetEndpoint(active) else { return nil }
+        var routes = endpoints.filter { allowsEmbedded || $0.scheme == "https" }
+        if !routes.contains(active) {
+            if routes.count == 8 { routes.removeLast() }
+            routes.append(active)
+        }
+        return routes
+    }
+}
+
 func remoteRouteCanRetry(_ error: Error) -> Bool {
     if case RemoteError.network = error { return true }
     if case RemoteError.enrollment = error { return true }
+    if case RemoteError.certificate = error { return true }
     guard let url = error as? URLError else { return false }
     return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
             .dnsLookupFailed, .notConnectedToInternet, .cannotLoadFromNetwork].contains(url.code)
@@ -237,20 +264,25 @@ func withRemoteTimeout<T>(_ timeout: TimeInterval, discard: @escaping @MainActor
     }
 }
 
-// 只读探测错峰竞速；内嵌节点共用一个 worker，避免重复入网。
+// 各种连接方式同时启动；同类 HTTPS 备用地址错峰，内嵌地址共用一个 worker。
 @MainActor
 func selectRemoteRoute<T>(_ endpoints: [URL], discard: @escaping @MainActor (T) -> Void = { _ in }, connect: @escaping @MainActor (URL) async throws -> T) async throws -> (URL, T) {
-    var workers = endpoints.enumerated().filter { $0.element.scheme != "http" }.map { [$0] }
-    let embedded = Array(endpoints.enumerated().filter { $0.element.scheme == "http" })
-    if !embedded.isEmpty { workers.append(embedded) }
+    let direct = endpoints.filter { $0.scheme != "http" }
+    let lan = direct.filter { $0.host?.hasPrefix("100.") != true }
+    let system = direct.filter { $0.host?.hasPrefix("100.") == true }
+    var workers = [lan, system].flatMap { routes in
+        routes.enumerated().map { (delay: $0.offset * 150, routes: [$0.element]) }
+    }
+    let embedded = endpoints.filter { $0.scheme == "http" }
+    if !embedded.isEmpty { workers.append((0, embedded)) }
     return try await withThrowingTaskGroup(of: Result<(URL, T), Error>.self) { group in
         defer { group.cancelAll() }
         for worker in workers {
             group.addTask { @MainActor in
                 var failure: Error = RemoteError.network
                 do {
-                    try await Task.sleep(for: .milliseconds(worker[0].offset * 150))
-                    for (_, endpoint) in worker {
+                    if worker.delay > 0 { try await Task.sleep(for: .milliseconds(worker.delay)) }
+                    for endpoint in worker.routes {
                         try Task.checkCancellation()
                         do { return .success((endpoint, try await connect(endpoint))) }
                         catch {
@@ -279,6 +311,7 @@ func selectRemoteRoute<T>(_ endpoints: [URL], discard: @escaping @MainActor (T) 
                     return connection
                 case .failure(let error):
                     guard remoteRouteCanRetry(error) else { throw error }
+                    if case RemoteError.certificate = failure { continue }
                     failure = error
                 }
             }
@@ -349,6 +382,7 @@ struct ComputerStatus: Decodable {
     let webRelease: String?
     let webAccountEntry: Bool
     let themeAccent: String?
+    let connectionRoutes: RemoteConnectionRoutes?
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -360,9 +394,10 @@ struct ComputerStatus: Decodable {
         webAccountEntry = (try? fields.decode(Bool.self, forKey: .webAccountEntry)) == true
         let accent = try? fields.decode(String.self, forKey: .themeAccent)
         themeAccent = accent == "" ? "" : RemoteThemeAccent.normalized(accent)
+        connectionRoutes = try? fields.decode(RemoteConnectionRoutes.self, forKey: .connectionRoutes)
     }
 
-    private enum CodingKeys: String, CodingKey { case product, `protocol`, scope, online, webRelease, webAccountEntry, themeAccent }
+    private enum CodingKeys: String, CodingKey { case product, `protocol`, scope, online, webRelease, webAccountEntry, themeAccent, connectionRoutes }
 
     func validate() throws {
         guard product == "WeQ Remote", self.protocol == 1, scope == "status:read", online else { throw RemoteError.response }
@@ -372,12 +407,18 @@ struct ComputerStatus: Decodable {
 final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let endpoint: URL?
     let fingerprint: String?
+    private let trustLock = NSLock()
+    private var rejectedTrust = false
+    var certificateRejected: Bool { trustLock.withLock { rejectedTrust } }
     init(endpoint: URL? = nil, fingerprint: String? = nil) { self.endpoint = endpoint; self.fingerprint = fingerprint }
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard fingerprint != nil else { completionHandler(.performDefaultHandling, nil); return }
         if let credential = pinnedCredential(challenge, endpoint: endpoint, fingerprint: fingerprint) { completionHandler(.useCredential, credential) }
-        else { completionHandler(.cancelAuthenticationChallenge, nil) }
+        else {
+            trustLock.withLock { rejectedTrust = true }
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -467,7 +508,17 @@ struct RemoteAPI {
             request.httpBody = try JSONEncoder().encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (bytes, response) = try await session.bytes(for: request, delegate: session.delegate as? URLSessionTaskDelegate)
+        let delegate = session.delegate as? URLSessionTaskDelegate
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+        } catch {
+            if !Task.isCancelled, (delegate as? NoRedirectDelegate)?.certificateRejected == true {
+                throw RemoteError.certificate
+            }
+            throw error
+        }
         guard let response = response as? HTTPURLResponse else { throw RemoteError.response }
         if response.statusCode == 401 { throw RemoteError.unauthorized }
         guard (200..<300).contains(response.statusCode) else { throw RemoteError.http(response.statusCode) }
