@@ -93,7 +93,8 @@ public final class MainActivity extends Activity {
     private String connectionRoute = "未选择";
     private android.net.ConnectivityManager connectivity;
     private android.net.ConnectivityManager.NetworkCallback pathMonitor;
-    private int healthEpoch, connectionRecovery;
+    private int healthEpoch, connectionRecovery, foregroundRevision;
+    private boolean foregroundPending;
     private boolean eventCheckPending;
     private long lastEventCheck = -5000;
     private final Runnable eventCheck = new Runnable() { public void run() {
@@ -245,7 +246,7 @@ public final class MainActivity extends Activity {
     }
 
     private void publishConnectionHealth() {
-        if (webLoaded && webFeatures != null) webFeatures.connectionState(health.state(), connectionRecovery);
+        if (webLoaded && webFeatures != null) webFeatures.connectionState(health.state(), connectionRecovery, foregroundRevision);
     }
 
     void receiveConnectionFailure(android.webkit.WebView page) {
@@ -335,6 +336,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         visible = false;
         healthEpoch++;
+        if (webLoaded && !reconnectPaused) foregroundPending = true;
         main.removeCallbacks(eventCheck); eventCheckPending = false;
         health.suspend();
         main.removeCallbacks(healthDeadline);
@@ -1706,6 +1708,10 @@ public final class MainActivity extends Activity {
                         connectionRoute = embedded ? "内嵌 Tailscale" : "系统网络（HTTPS）";
                         networkState.setText("Tailscale：" + ("Running".equals(tailnet) ? "已连接" : embedded ? "状态待确认" : "未使用（系统网络）"));
                         if (health.suspected) connectionRecovery++;
+                        if (liveCheck && foregroundPending) {
+                            foregroundPending = false;
+                            foregroundRevision++;
+                        }
                         health.succeeded(System.currentTimeMillis(), milliseconds, SystemClock.elapsedRealtime());
                         publishConnectionHealth();
                         scheduleConnectionWarning();
@@ -1794,6 +1800,8 @@ public final class MainActivity extends Activity {
                     @Override public void onPageStarted(android.webkit.WebView view, String url, android.graphics.Bitmap icon) {
                         if (webView != page) return;
                         webStartupRevision++;
+                        foregroundPending = false;
+                        foregroundRevision = 0;
                         webLoaded = false;
                         webMenuReady = false;
                         webStartupProblem = null;
@@ -1980,6 +1988,8 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(healthDeadline);
         main.removeCallbacks(webStartupTimeout);
         webLoaded = false;
+        foregroundPending = false;
+        foregroundRevision = 0;
         webMenuReady = false;
         webDownload = null;
         webDevelopmentProgress = null;

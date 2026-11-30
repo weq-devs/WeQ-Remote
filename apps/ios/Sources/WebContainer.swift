@@ -292,10 +292,10 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     var onMenuReady: ((Bool) -> Void)?
     var onConnectionFailure: (() -> Void)?
 
-    func updateConnectionHealth(warning: ConnectionHealth.Warning?, recovery: Int = 0) {
+    func updateConnectionHealth(warning: ConnectionHealth.Warning?, recovery: Int, foreground: Int) {
         guard !closed else { return }
         let state = warning == .network ? "network" : warning == .connection ? "connection" : "connected"
-        view.evaluateJavaScript("window.weqRemoteConnection={state:'\(state)',recovery:\(recovery)};window.dispatchEvent(new Event('weq-remote-connection'));", completionHandler: nil)
+        view.evaluateJavaScript("window.weqRemoteConnection={state:'\(state)',recovery:\(recovery),foreground:\(foreground)};window.dispatchEvent(new Event('weq-remote-connection'));", completionHandler: nil)
     }
 
     func updateWindowLayout(_ layout: RemoteWindowLayout) {
@@ -402,7 +402,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             source: "window.addEventListener('weq-remote-startup',function(){if(window.weqRemoteStartup)window.webkit.messageHandlers.weqStartup.postMessage(window.weqRemoteStartup)});",
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController.addUserScript(WKUserScript(
-            source: "window.weqRemoteConnection={state:'connected'};window.weqRemoteShell={openMenu:function(){window.webkit.messageHandlers.weqShell.postMessage('menu')},connectionFailed:function(){window.webkit.messageHandlers.weqConnection.postMessage('failed')}};",
+            source: "window.weqRemoteConnection={state:'connected',foreground:0};window.weqRemoteShell={openMenu:function(){window.webkit.messageHandlers.weqShell.postMessage('menu')},connectionFailed:function(){window.webkit.messageHandlers.weqConnection.postMessage('failed')}};",
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if endpoint.scheme == "http" {
             let media = RemoteNativeMedia(view: view, endpoint: endpoint)

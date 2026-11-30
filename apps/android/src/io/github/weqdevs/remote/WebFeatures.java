@@ -307,7 +307,7 @@ final class WebFeatures extends WebChromeClient {
     }
 
     private void injectShell() {
-        view.evaluateJavascript("if(!window.weqRemoteShell){window.weqRemoteConnection=window.weqRemoteConnection||{state:'connected'};window.weqRemoteShell={openMenu:function(){weqRemoteLinks.openMenu()},connectionFailed:function(){weqRemoteLinks.connectionFailed()}};window.dispatchEvent(new Event('weq-remote-shell-ready'));}", null);
+        view.evaluateJavascript("if(!window.weqRemoteShell){window.weqRemoteConnection=window.weqRemoteConnection||{state:'connected',foreground:0};window.weqRemoteShell={openMenu:function(){weqRemoteLinks.openMenu()},connectionFailed:function(){weqRemoteLinks.connectionFailed()}};window.dispatchEvent(new Event('weq-remote-shell-ready'));}", null);
     }
 
     void observeMenu(int revision) {
@@ -315,9 +315,9 @@ final class WebFeatures extends WebChromeClient {
         injectShell();
         if (!menuObserver.isEmpty()) view.evaluateJavascript(menuObserver + "\n(function(ready){weqRemoteLinks.menuReady(" + revision + ",ready);});", null);
     }
-    void connectionState(String state, int recovery) {
+    void connectionState(String state, int recovery, int foreground) {
         if (closed) return;
-        view.evaluateJavascript("window.weqRemoteConnection={state:" + org.json.JSONObject.quote(state) + ",recovery:" + recovery + "};window.dispatchEvent(new Event('weq-remote-connection'));", null);
+        view.evaluateJavascript("window.weqRemoteConnection={state:" + org.json.JSONObject.quote(state) + ",recovery:" + recovery + ",foreground:" + foreground + "};window.dispatchEvent(new Event('weq-remote-connection'));", null);
     }
     @Override public boolean onShowFileChooser(WebView web, ValueCallback<Uri[]> callback, FileChooserParams params) {
         cancelChooser();

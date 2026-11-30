@@ -63,7 +63,7 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 
 - 前台每 15 秒复用 `GET /v1/status`。首轮总预算 5 秒，第二轮 10 秒，之后每轮增加 5 秒，成功后重置。入网与候选入口共用预算，失败重试至少间隔 500 毫秒。第二轮开始后 5 秒提示。无网络或网页失败持续 10 秒、前台 30 秒无成功验证也独立触发。提示与探测超时保留网页和代理。
 - [共用观察脚本](../resources/web-connection-health.js)在 iOS 文档开始、Android 文档提交后注入，合并同源 fetch 网络拒绝和 WebSocket 错误／异常关闭。主动取消、正常关闭及外链失败排除。页面也可通过 `weqRemoteShell.connectionFailed?()` 补报既有失败。后台停止监听与计时，旧轮次结果丢弃。鉴权成功才判定恢复。
-- `window.weqRemoteConnection` 保存 `{state,recovery?}`，`state` 为 `connected`、`network` 或 `connection`，`recovery` 计已提醒后恢复的次数。网页先读快照，再监听 `weq-remote-connection`，同一条 WeQ 横幅原地更新。未注入时使用网页自身的提示。[双端时间线用例](../tests/connection-health-vectors.json)覆盖检测规则。
+- `window.weqRemoteConnection` 保存 `{state,recovery?,foreground?}`，`state` 为 `connected`、`network` 或 `connection`，`recovery` 计已提醒后恢复的次数。`foreground` 从 0 开始，仅在保留当前网页、从后台返回并成功验证电脑连接后递增；检查失败时留到下次验证成功。网页先读快照，再监听 `weq-remote-connection`，同一条 WeQ 横幅原地更新。配套网页用 `foreground` 补查消息和任务，并在现有实时连接不响应时重建订阅。旧壳省略字段，网页用可见性变化尝试恢复。[双端时间线用例](../tests/connection-health-vectors.json)覆盖检测规则。
 
 ### QQ 图片
 

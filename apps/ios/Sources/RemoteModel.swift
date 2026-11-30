@@ -86,6 +86,8 @@ final class RemoteModel: ObservableObject {
     private var lastEventCheck: TimeInterval?
     private var healthEpoch = 0
     private var connectionRecovery = 0
+    private var foregroundRevision = 0
+    private var foregroundPending = false
     private var networkCostMonitorID: UUID?
     private var credentialsReadable = true
 
@@ -189,7 +191,7 @@ final class RemoteModel: ObservableObject {
 
     private func publishConnectionHealth() {
         guard webReady else { return }
-        webSession?.updateConnectionHealth(warning: health.warning, recovery: connectionRecovery)
+        webSession?.updateConnectionHealth(warning: health.warning, recovery: connectionRecovery, foreground: foregroundRevision)
     }
 
     var connectionCheckInterval: TimeInterval { health.checkInterval }
@@ -375,6 +377,7 @@ final class RemoteModel: ObservableObject {
 
     func suspend() {
         healthEpoch += 1
+        if webReady && !reconnectPaused { foregroundPending = true }
         healthDeadline?.cancel()
         healthDeadline = nil
         health.suspend()
@@ -552,6 +555,8 @@ final class RemoteModel: ObservableObject {
         }
         session.onLoading = { [weak self, weak session] in
             guard let self, self.webSession === session else { return }
+            self.foregroundPending = false
+            self.foregroundRevision = 0
             self.webReady = false
             self.webMenuReady = false
             self.webDownload = nil
@@ -971,6 +976,10 @@ final class RemoteModel: ObservableObject {
             latency = selection.latencyMillis
             checkedAt = Date()
             if health.warning != nil { connectionRecovery += 1 }
+            if foregroundPending {
+                foregroundPending = false
+                foregroundRevision += 1
+            }
             health.succeeded(at: Date(), latency: latency)
             publishConnectionHealth()
             scheduleConnectionWarning()
@@ -1020,6 +1029,8 @@ final class RemoteModel: ObservableObject {
         acceptThemeAccent(nil)
         network.dataSaverMode = "auto"
         connectionRecovery = 0
+        foregroundRevision = 0
+        foregroundPending = false
         eventCheck?.cancel()
         eventCheck = nil
         eventCheckID = nil
