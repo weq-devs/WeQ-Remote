@@ -68,9 +68,13 @@ public final class MainActivity extends Activity {
     private boolean computerVerified;
     private Runnable enrollmentAction;
     private boolean rememberedComputer, hasCachedWeb;
+    private boolean addingComputer, credentialsReadable = true;
+    private ConnectionStore.Catalog savedComputers = new ConnectionStore.Catalog();
+    private static final int SCAN_PAIR = 7, SCAN_UPDATE = 8;
     private long expiresAt;
     private String testControl;
-    private String networkDirectory, pendingNetworkDirectory;
+    private volatile String networkDirectory;
+    private String pendingNetworkDirectory;
     private Invitation enrolling;
     private long enrollmentDeadline;
     private View setupView;
@@ -108,9 +112,7 @@ public final class MainActivity extends Activity {
     private boolean checkingUpdates;
     EditText invitation;
     Button pairButton, verifyButton, retryButton;
-    private Button cachedWebButton;
-    android.widget.ImageButton disconnectButton, updateButton;
-    private LinearLayout connectionActions;
+    private Button cachedWebButton, cancelAddButton;
     android.view.View scanButton;
     private LinearLayout pairSection;
     private android.widget.ProgressBar progress;
@@ -276,7 +278,10 @@ public final class MainActivity extends Activity {
                 if ("http".equals(uri.getScheme()) && "127.0.0.1".equals(uri.getHost()) && uri.getPort() > 0 && uri.getUserInfo() == null && "".equals(uri.getPath()) && uri.getQuery() == null && uri.getFragment() == null) testControl = control;
             } catch (Exception ignored) { }
         }
-        try { rememberedComputer = ConnectionStore.load(this) != null; } catch (Exception ignored) { }
+        try { savedComputers = ConnectionStore.load(this, getPreferences(MODE_PRIVATE).getString("networkState", "")); }
+        catch (Exception ignored) { credentialsReadable = false; }
+        rememberedComputer = savedComputers.current() != null;
+        useSavedNetwork();
         updateCachedWebAvailability();
         reconnectPaused = !getPreferences(MODE_PRIVATE).getBoolean("autoConnectOnLaunch", true);
         syncComputerThemeAccent = getPreferences(MODE_PRIVATE).getBoolean("syncComputerThemeAccent", true);
@@ -297,10 +302,6 @@ public final class MainActivity extends Activity {
         }
         if (!BuildConfig.TESTING) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         invitation.setSaveEnabled(false);
-        if (testControl == null) {
-            String selected = getPreferences(MODE_PRIVATE).getString("networkState", "");
-            if (selected.matches("enrolled-[a-f0-9]{64}")) networkDirectory = new java.io.File(new java.io.File(getNoBackupFilesDir(), "tailnet"), selected).getAbsolutePath();
-        }
         if (getIntent().getData() != null) invitation.setText(getIntent().getData().toString());
         if (testControl != null) { invitation.setText(getIntent().getStringExtra("test_invitation")); enabled = true; }
         insetWebView = android.os.Build.VERSION.SDK_INT >= 30 && !webViewHandlesSafeArea();
@@ -414,9 +415,23 @@ public final class MainActivity extends Activity {
         topBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
         android.widget.ImageView brandMark = new android.widget.ImageView(this);
         brandMark.setImageResource(getResources().getIdentifier("ic_computer", "drawable", getPackageName()));
-        brandMark.setPadding(dp(6), dp(6), dp(6), dp(6));
         brandMark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        topBar.addView(brandMark, new LinearLayout.LayoutParams(dp(30), dp(30)));
+        android.widget.ImageView dropdown = new android.widget.ImageView(this);
+        dropdown.setImageResource(getResources().getIdentifier("ic_chevron_down", "drawable", getPackageName()));
+        dropdown.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout computerMark = new LinearLayout(this);
+        computerMark.setGravity(android.view.Gravity.CENTER);
+        computerMark.addView(brandMark, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        LinearLayout.LayoutParams dropdownParams = new LinearLayout.LayoutParams(dp(12), dp(12));
+        dropdownParams.setMarginStart(dp(3));
+        computerMark.addView(dropdown, dropdownParams);
+        android.widget.FrameLayout computerMenu = new android.widget.FrameLayout(this);
+        computerMenu.setContentDescription("切换电脑");
+        computerMenu.setTooltipText("切换电脑");
+        computerMenu.setFocusable(true);
+        computerMenu.setOnClickListener(view -> showComputerMenu(view, errorColor));
+        computerMenu.addView(computerMark, new android.widget.FrameLayout.LayoutParams(dp(44), dp(30), android.view.Gravity.CENTER));
+        topBar.addView(computerMenu, new LinearLayout.LayoutParams(dp(44), dp(44)));
         TextView brand = text("WeQ Remote", 16);
         brand.setTypeface(null, android.graphics.Typeface.BOLD);
         brand.setTextColor(ink);
@@ -543,7 +558,7 @@ public final class MainActivity extends Activity {
         scanLabel.setTypeface(null, android.graphics.Typeface.BOLD);
         scanLabel.setPadding(dp(12), 0, 0, 0);
         scan.addView(scanLabel);
-        scan.setOnClickListener(v -> scanConnection());
+        scan.setOnClickListener(v -> scanConnection(SCAN_PAIR));
         scanButton = scan;
         pairSection.addView(scan, new LinearLayout.LayoutParams(-1, dp(58)));
         LinearLayout input = new LinearLayout(this);
@@ -583,18 +598,6 @@ public final class MainActivity extends Activity {
         pairButton.setOnClickListener(view -> pair());
         input.addView(pairButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
-        connectionActions = new LinearLayout(this);
-        connectionActions.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(-1, dp(52));
-        actionsParams.topMargin = dp(12);
-        dock.addView(connectionActions, actionsParams);
-        updateButton = new android.widget.ImageButton(this);
-        updateButton.setImageResource(getResources().getIdentifier("ic_scan", "drawable", getPackageName()));
-        updateButton.setContentDescription("扫码更新连接");
-        updateButton.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x22000000), background(card, border, dp(14)), null));
-        updateButton.setOnClickListener(view -> scanConnection());
-        connectionActions.addView(updateButton, new LinearLayout.LayoutParams(dp(52), dp(52)));
-
         retryButton = new Button(this);
         retryButton.setText("连接");
         retryButton.setAllCaps(false);
@@ -607,18 +610,9 @@ public final class MainActivity extends Activity {
             else if (canReloadFailedWeb()) reloadWebView();
             else retryComputer();
         });
-        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(0, dp(52), 1f);
-        retryParams.setMargins(dp(12), 0, dp(12), 0);
-        connectionActions.addView(retryButton, retryParams);
-
-        disconnectButton = new android.widget.ImageButton(this);
-        disconnectButton.setImageResource(android.R.drawable.ic_menu_delete);
-        disconnectButton.setColorFilter(errorColor);
-        disconnectButton.setContentDescription("删除电脑");
-        disconnectButton.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x22000000), background(card, border, dp(14)), null));
-        disconnectButton.setOnClickListener(view -> forgetComputer());
-        disconnectButton.setVisibility(View.GONE);
-        connectionActions.addView(disconnectButton, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(-1, dp(52));
+        retryParams.topMargin = dp(12);
+        dock.addView(retryButton, retryParams);
 
         cachedWebButton = new Button(this);
         cachedWebButton.setText("直接进入本地缓存界面");
@@ -628,6 +622,16 @@ public final class MainActivity extends Activity {
             android.content.res.ColorStateList.valueOf(0x22000000), null, oval(Color.WHITE)));
         cachedWebButton.setOnClickListener(view -> openCachedWeb());
         dock.addView(cachedWebButton, new LinearLayout.LayoutParams(-1, -2));
+        cancelAddButton = button("取消添加电脑", () -> {
+            addingComputer = false;
+            disconnectNetwork();
+            useSavedNetwork();
+        });
+        cancelAddButton.setMinHeight(dp(48));
+        cancelAddButton.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x22000000), null, oval(Color.WHITE)));
+        cancelAddButton.setVisibility(View.GONE);
+        dock.addView(cancelAddButton, new LinearLayout.LayoutParams(-1, -2));
         repaintHomeTheme = () -> {
             int fill = ThemeAccent.fill(themeAccent(), dark), actionText = ThemeAccent.onFill(fill);
             accentColor = ThemeAccent.readable(fill, dark);
@@ -635,7 +639,9 @@ public final class MainActivity extends Activity {
             android.content.res.ColorStateList accentTint = android.content.res.ColorStateList.valueOf(accentColor);
             android.content.res.ColorStateList ripple = android.content.res.ColorStateList.valueOf(ThemeAccent.tint(actionText, 48));
             brandMark.setColorFilter(accentColor);
-            brandMark.setBackground(background(tint, Color.TRANSPARENT, dp(9)));
+            dropdown.setColorFilter(accentColor);
+            computerMark.setBackground(background(tint, Color.TRANSPARENT, dp(9)));
+            computerMenu.setForeground(new android.graphics.drawable.RippleDrawable(accentTint.withAlpha(40), null, oval(Color.WHITE)));
             ((android.widget.ImageButton) setupMenu).setColorFilter(accentColor);
             ((GradientDrawable) disc.getBackground()).setColor(ThemeAccent.tint(accentColor, 26));
             downloadRing.setAccent(accentColor);
@@ -648,10 +654,10 @@ public final class MainActivity extends Activity {
             scanLabel.setTextColor(actionText);
             pairButton.setBackground(new android.graphics.drawable.RippleDrawable(ripple, oval(fill), null));
             playIcon.setTint(actionText);
-            updateButton.setColorFilter(accentColor);
             retryButton.setTextColor(accentColor);
             retryButton.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x22000000), background(tint, tint, dp(14)), null));
             cachedWebButton.setTextColor(accentColor);
+            cancelAddButton.setTextColor(accentColor);
             ((GradientDrawable) statusDot.getBackground()).setColor(statusText().equals("连接中") || claimID != null ? accentColor : idleDotColor);
         };
         repaintHomeTheme.run();
@@ -753,7 +759,7 @@ public final class MainActivity extends Activity {
     private void render() {
         if (fallbackMenu != null) renderConnectionMenu();
         boolean loading = isConnecting();
-        boolean canPair = claimID == null && !rememberedComputer && !paired;
+        boolean canPair = claimID == null && (addingComputer || !rememberedComputer) && !paired;
         pairSection.setVisibility(canPair ? View.VISIBLE : View.GONE);
         scanButton.setEnabled(!busy);
         boolean needsAuthorization = failure != null && failure.kind == FailureKind.AUTHORIZATION;
@@ -771,14 +777,12 @@ public final class MainActivity extends Activity {
         developmentCount.setVisibility(development ? View.VISIBLE : View.GONE);
         if (development) setTextIfChanged(developmentCount, "资源加载\n" + webDevelopmentProgress.completed + " 项");
         markIcon.setVisibility(loading ? View.INVISIBLE : View.VISIBLE);
-        connectionActions.setVisibility(paired || rememberedComputer || loading ? View.VISIBLE : View.GONE);
-        updateButton.setVisibility(rememberedComputer ? View.VISIBLE : View.GONE);
-        retryButton.setVisibility(rememberedComputer || loading ? View.VISIBLE : View.GONE);
+        retryButton.setVisibility(!addingComputer && (rememberedComputer || loading) ? View.VISIBLE : View.GONE);
         setTextIfChanged(retryButton, loading ? "停止" : canReloadFailedWeb() ? "重新加载" : failure == null ? "连接" : "重新连接");
         // 为缓存入口保留位置，连接与停止使用同一行。
-        cachedWebButton.setVisibility(!rememberedComputer ? View.GONE : hasCachedWeb && !loading ? View.VISIBLE : View.INVISIBLE);
+        cachedWebButton.setVisibility(addingComputer || !rememberedComputer ? View.GONE : hasCachedWeb && !loading ? View.VISIBLE : View.INVISIBLE);
+        cancelAddButton.setVisibility(addingComputer ? View.VISIBLE : View.GONE);
         retryButton.setEnabled(true);
-        disconnectButton.setVisibility(paired || claimID != null || rememberedComputer ? View.VISIBLE : View.GONE);
         codeView.setVisibility(claimID != null ? View.VISIBLE : View.GONE);
         String status = statusText();
         if (!android.text.TextUtils.equals(statusPill.getText(), status)) {
@@ -808,10 +812,10 @@ public final class MainActivity extends Activity {
         render();
     }
 
-    private void scanConnection() {
+    private void scanConnection(int request) {
         reconnectPaused = true;
         stopNetwork(true);
-        startActivityForResult(new Intent(this, ScannerActivity.class), 7);
+        startActivityForResult(new Intent(this, ScannerActivity.class), request);
     }
 
     private String heroTitle() {
@@ -819,7 +823,8 @@ public final class MainActivity extends Activity {
         if (!webLoaded && !hasWebFailure() && (paired || webGateway != null)) return webLoadingStage;
         if (busy) return paired ? "正在验证电脑授权" : "正在连接电脑";
         if (failure != null) return failure.kind.title;
-        if (rememberedComputer) return "我的电脑";
+        if (addingComputer) return "添加电脑";
+        if (rememberedComputer) return ConnectionStore.label(savedComputers.current());
         return "连接电脑";
     }
 
@@ -832,7 +837,10 @@ public final class MainActivity extends Activity {
         }
         if (busy) return computerHost("正在准备与电脑的连接");
         if (failure != null) return computerHost("");
-        if (rememberedComputer) return computerHost("已保存上次配对的电脑");
+        if (!addingComputer && rememberedComputer) {
+            JSONObject computer = savedComputers.current();
+            return computer.optString("name").isEmpty() ? "已保存的电脑" : ConnectionStore.address(computer);
+        }
         return "在电脑上的 WeQ 生成配对码，扫码或粘贴链接即可连接";
     }
 
@@ -843,18 +851,100 @@ public final class MainActivity extends Activity {
 
     private String statusText() {
         if (claimID != null) return "等待批准";
-        if (rememberedComputer || paired) return "已配对";
+        if (!addingComputer && (rememberedComputer || paired)) return "已配对";
         return isConnecting() ? "连接中" : "未配对";
     }
 
-    private void forgetComputer() {
+    private void forgetComputer(JSONObject computer) {
+        String id = ConnectionStore.id(computer);
+        if (!id.equals(savedComputers.selected)) return;
         new android.app.AlertDialog.Builder(this).setTitle("删除电脑？")
-            .setMessage("将清除本机保存的电脑连接，下次需要重新扫码并在电脑上批准。电脑上的设备授权不会撤销。")
+            .setMessage("将移除本机的「" + ConnectionStore.label(computer) + "」和对应缓存。电脑上的设备授权不会撤销。")
             .setNegativeButton("取消", null)
             .setPositiveButton("删除电脑", (dialog, which) -> {
-                reconnectPaused = true;
-                closeWeb(); ConnectionStore.delete(this); rememberedComputer = false; Androidnet.clearWebCache(); disconnectNetwork();
+                if (id.equals(savedComputers.selected)) forgetSelectedComputer();
             }).show();
+    }
+
+    private void saveComputers(ConnectionStore.Catalog catalog) throws Exception {
+        if (!credentialsReadable) throw new Exception("无法读取已保存的电脑凭据。");
+        ConnectionStore.save(this, catalog);
+        savedComputers = catalog;
+        rememberedComputer = catalog.current() != null;
+        updateCachedWebAvailability();
+    }
+
+    private void useSavedNetwork() {
+        JSONObject computer = savedComputers.current();
+        String identity = computer == null ? null : ConnectionStore.validEnrollment(computer.optString("enrollment"));
+        networkDirectory = identity == null || testControl != null ? null : new java.io.File(new java.io.File(getNoBackupFilesDir(), "tailnet"), identity).getAbsolutePath();
+    }
+
+    private String enrollmentState() {
+        String directory = networkDirectory;
+        return directory == null ? null : new java.io.File(directory).getName();
+    }
+
+    private boolean forgetSelectedComputer() {
+        JSONObject computer = savedComputers.current();
+        if (computer == null) return false;
+        reconnectPaused = true;
+        disconnectNetwork();
+        try { saveComputers(savedComputers.removeSelected()); }
+        catch (Exception e) { showFailure(FailureKind.VERIFICATION, "无法移除本机保存的电脑，请重试。"); return false; }
+        useSavedNetwork();
+        final String removed = ConnectionStore.id(computer), directory = webCodeDirectory();
+        cacheWorker.execute(() -> Androidnet.clearComputerCache(directory, removed));
+        render();
+        return true;
+    }
+
+    private void selectComputer(String id) throws Exception {
+        saveComputers(savedComputers.select(id));
+        addingComputer = false;
+        disconnectNetwork();
+        useSavedNetwork();
+    }
+
+    private void switchComputer(String id) {
+        if (pairingInProgress || id.equals(savedComputers.selected)) return;
+        try { selectComputer(id); reconnectPaused = false; restoreComputer(); }
+        catch (Exception e) { showFailure(FailureKind.VERIFICATION, "无法切换电脑，请重试。"); }
+    }
+
+    private void beginAddingComputer() {
+        if (pairingInProgress || addingComputer) return;
+        reconnectPaused = true;
+        addingComputer = true;
+        disconnectNetwork();
+        useSavedNetwork();
+    }
+
+    private void showComputerMenu(View anchor, int errorColor) {
+        android.widget.PopupMenu popup = new android.widget.PopupMenu(this, anchor, android.view.Gravity.START);
+        android.view.Menu menu = popup.getMenu();
+        for (JSONObject computer : savedComputers.computers) {
+            String id = ConnectionStore.id(computer);
+            menu.add(1, android.view.Menu.NONE, android.view.Menu.NONE, ConnectionStore.label(computer))
+                .setCheckable(true).setChecked(id.equals(savedComputers.selected)).setEnabled(!pairingInProgress)
+                .setOnMenuItemClickListener(item -> { switchComputer(id); return true; });
+        }
+        menu.setGroupCheckable(1, true, true);
+        menu.add("添加电脑").setEnabled(!pairingInProgress && !addingComputer)
+            .setOnMenuItemClickListener(item -> { beginAddingComputer(); return true; });
+        JSONObject current = savedComputers.current();
+        if (current != null && !addingComputer) {
+            String id = ConnectionStore.id(current);
+            menu.add("更新连接资料").setOnMenuItemClickListener(item -> {
+                if (id.equals(savedComputers.selected)) scanConnection(SCAN_UPDATE);
+                return true;
+            });
+            menu.add("重命名当前电脑").setOnMenuItemClickListener(item -> { renameComputer(ConnectionStore.id(current)); return true; });
+            android.text.SpannableString remove = new android.text.SpannableString("删除当前电脑");
+            remove.setSpan(new android.text.style.ForegroundColorSpan(errorColor), 0, remove.length(), 0);
+            menu.add(remove).setOnMenuItemClickListener(item -> { forgetComputer(current); return true; });
+        }
+        popup.show();
     }
 
     void showConnectionMenu() {
@@ -866,7 +956,7 @@ public final class MainActivity extends Activity {
         String latency = health.latency == null ? "—" : health.latency + " ms";
         String build = "未知";
         try { build = Long.toString(android.os.Build.VERSION.SDK_INT >= 28 ? getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode() : getPackageManager().getPackageInfo(getPackageName(), 0).versionCode); } catch (Exception ignored) { }
-        return "连接：" + (node == null ? "未连接" : health.status()) + "\n电脑：" + (endpoint == null ? "未选择" : endpoint)
+        return "连接：" + (node == null ? "未连接" : health.status()) + "\n电脑：" + (endpoint != null ? endpoint : rememberedComputer ? ConnectionStore.label(savedComputers.current()) : "未选择")
             + "\n连接方式：" + connectionRoute + "\n" + networkState.getText()
             + "\n最近成功：" + checked + "\n请求耗时：" + latency
             + "\nWeQ Remote " + appVersion + " (" + build + ") · Android " + android.os.Build.VERSION.RELEASE;
@@ -880,7 +970,23 @@ public final class MainActivity extends Activity {
         scroll.addView(content);
         android.app.AlertDialog menu = new android.app.AlertDialog.Builder(this).setTitle("更多")
             .setView(scroll).setNegativeButton("完成", null).create();
-        LinearLayout connection = settingsGroup(content, "连接详情", 0);
+        boolean insideWeb = webLoaded || webView != null && reconnectPaused;
+        if (insideWeb) {
+            LinearLayout computers = settingsGroup(content, "电脑", 0);
+            for (JSONObject computer : savedComputers.computers) {
+                String id = ConnectionStore.id(computer), label = ConnectionStore.label(computer);
+                if (id.equals(savedComputers.selected)) {
+                    TextView current = text(label + "（当前）", 16);
+                    current.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                    current.setMinHeight(dp(48));
+                    computers.addView(current);
+                } else {
+                    computers.addView(button(label, () -> { menu.dismiss(); switchComputer(id); }));
+                }
+            }
+            computers.addView(button("添加电脑", () -> { menu.dismiss(); beginAddingComputer(); }));
+        }
+        LinearLayout connection = settingsGroup(content, "连接详情", insideWeb ? 16 : 0);
         TextView details = text(connectionDetails(), 14);
         details.setTextIsSelectable(true);
         connection.addView(details, new LinearLayout.LayoutParams(-1, -2));
@@ -930,6 +1036,33 @@ public final class MainActivity extends Activity {
         checkUpdate.setEnabled(!checkingUpdates);
         updates.addView(checkUpdate);
         menu.show();
+    }
+
+    private void renameComputer(String id) {
+        JSONObject current = savedComputers.current();
+        if (current == null || !id.equals(ConnectionStore.id(current))) return;
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(40) });
+        name.setHint(ConnectionStore.address(current));
+        name.setText(current.optString("name"));
+        name.setSelection(name.length());
+        LinearLayout content = new LinearLayout(this);
+        content.setPadding(dp(24), dp(12), dp(24), 0);
+        content.addView(name, new LinearLayout.LayoutParams(-1, -2));
+        new android.app.AlertDialog.Builder(this).setTitle("重命名电脑").setView(content)
+            .setNegativeButton("取消", null).setPositiveButton("保存", (dialog, which) -> {
+                JSONObject latest = savedComputers.current();
+                if (latest == null || !id.equals(ConnectionStore.id(latest))) return;
+                try {
+                    String text = name.getText().toString().trim();
+                    JSONObject updated = new JSONObject(latest.toString()).put("name", text.isEmpty() ? null : text);
+                    saveComputers(savedComputers.save(updated, false));
+                    render();
+                } catch (Exception e) {
+                    new android.app.AlertDialog.Builder(this).setMessage("无法保存电脑名称").setPositiveButton("好", null).show();
+                }
+            }).show();
     }
 
     private String themeAccent() {
@@ -1138,7 +1271,10 @@ public final class MainActivity extends Activity {
         final Client client = node; final int revision = generation;
         if (client == null || !visible || awaitingNetwork != null) return;
         long timeout = 45000;
-        if (enrolling != null) timeout = Math.min(enrollmentDeadline - SystemClock.elapsedRealtime(), enrolling.expiresAt - System.currentTimeMillis());
+        if (enrolling != null) {
+            timeout = enrollmentDeadline - SystemClock.elapsedRealtime();
+            if (enrolling.authKey != null) timeout = Math.min(timeout, enrolling.expiresAt - System.currentTimeMillis());
+        }
         StatusWait readiness = client.newStatusWait(Math.max(1, timeout));
         awaitingNetwork = readiness;
         worker.execute(() -> {
@@ -1161,13 +1297,12 @@ public final class MainActivity extends Activity {
                             Invitation link = enrolling; enrolling = null;
                             Runnable resume = enrollmentAction; enrollmentAction = null;
                             networkDirectory = pendingNetworkDirectory;
-                            getPreferences(MODE_PRIVATE).edit().putString("networkState", new java.io.File(networkDirectory).getName()).apply();
                             busy = false;
                             if (resume != null) resume.run(); else claim(link);
                             return;
                         }
-                        if (SystemClock.elapsedRealtime() >= enrollmentDeadline || System.currentTimeMillis() >= enrolling.expiresAt || loginURL != null || "NeedsMachineAuth".equals(state)) {
-                            stopNetwork(true); showFailure(rememberedComputer ? FailureKind.CONNECTION : FailureKind.PAIRING,
+                        if (SystemClock.elapsedRealtime() >= enrollmentDeadline || enrolling.authKey != null && System.currentTimeMillis() >= enrolling.expiresAt || loginURL != null || "NeedsMachineAuth".equals(state)) {
+                            stopNetwork(true); useSavedNetwork(); showFailure(rememberedComputer && !addingComputer ? FailureKind.CONNECTION : FailureKind.PAIRING,
                                 "入网未完成，请检查 Key 是否已使用、过期或需要管理员批准，再重新生成邀请。"); return;
                         }
                         busy = true;
@@ -1224,6 +1359,7 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(eventCheck); eventCheckPending = false; lastEventCheck = -5000;
         health = new ConnectionHealth(); connectionRoute = "未选择";
         receiveThemeAccent(null);
+        dataSaverMode = "auto";
         closeWeb();
         generation++;
         pairingInProgress = false; approvalInFlight = false;
@@ -1231,11 +1367,29 @@ public final class MainActivity extends Activity {
         computerVerified = false; failure = null; busy = false;
     }
     private void pair() {
-        if (busy || pairingInProgress) return;
+        pair(false);
+    }
+    private void pair(boolean updating) {
+        if (pairingInProgress) return;
         try {
+            if (!credentialsReadable) { showFailure(FailureKind.VERIFICATION, "无法读取已保存的电脑凭据。"); return; }
             Invitation link = Invitation.parse(invitation.getText().toString());
+            JSONObject match = updating ? savedComputers.current() : savedComputers.matching(link);
+            if (match != null) {
+                String id = ConnectionStore.id(match);
+                if (!id.equals(savedComputers.selected)) selectComputer(id);
+                else { addingComputer = false; stopNetwork(true); useSavedNetwork(); }
+                reconnectPaused = false;
+                updateConnection(link);
+                return;
+            }
+            if (updating) return;
+            if (rememberedComputer) {
+                addingComputer = true;
+                stopNetwork(true);
+                useSavedNetwork();
+            } else if (busy && testControl != null) return;
             reconnectPaused = false;
-            if (rememberedComputer) { updateConnection(link); return; }
             if (link.multiRoute) {
                 if (link.authKey != null && testControl != null) throw new Exception("测试网络不接受正式入网密钥");
                 Runnable connect = () -> startMulti(new org.json.JSONArray(link.endpoints).toString(), link.fingerprint,
@@ -1249,15 +1403,15 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (link.fingerprint != null) { startDirect(link.endpoint, link.fingerprint, true, () -> claim(link)); return; }
-            if (link.authKey != null) {
+            if (link.authKey != null || node == null || !online) {
                 if (testControl != null) throw new Exception("测试网络不接受正式入网密钥");
-                        if (!visible || link.expiresAt <= System.currentTimeMillis()) { invitation.setText(""); showFailure(FailureKind.PAIRING, "邀请已过期，请重新生成。"); return; }
-                        stopNetwork(true); pairingInProgress = true; enabled = true; enrolling = link; enrollmentDeadline = SystemClock.elapsedRealtime() + 45000;
-                        startNetwork(link.authKey);
+                if (!visible) return;
+                stopNetwork(true); pairingInProgress = true; enabled = true; enrolling = link; enrollmentDeadline = SystemClock.elapsedRealtime() + 45000;
+                startNetwork(link.authKey);
                 return;
             }
             claim(link);
-        } catch (Exception e) { showFailure(rememberedComputer ? FailureKind.VERIFICATION : FailureKind.PAIRING,
+        } catch (Exception e) { showFailure(updating ? FailureKind.VERIFICATION : FailureKind.PAIRING,
             "配对链接无效或已过期，请重新生成；旧版邀请需先连接网络。"); }
     }
     private void beginRoute() {
@@ -1314,7 +1468,7 @@ public final class MainActivity extends Activity {
     }
     private boolean canUseRoute() { return visible || webGateway != null || pairingInProgress; }
     private void updateConnection(Invitation link) throws Exception {
-        JSONObject saved = ConnectionStore.load(this);
+        JSONObject saved = savedComputers.current();
         if (saved == null) throw new Exception("无法读取保存的电脑凭据");
         final String credential = saved.getString("token");
         if (!credential.matches("[a-f0-9]{64}")) throw new Exception("电脑凭据无效");
@@ -1356,11 +1510,8 @@ public final class MainActivity extends Activity {
 
     private void updateCachedWebAvailability() {
         hasCachedWeb = false;
-        if (!rememberedComputer) return;
-        try {
-            JSONObject saved = ConnectionStore.load(this);
-            if (saved != null) hasCachedWeb = Androidnet.hasCachedWebRelease(webCodeDirectory(), saved.getString("token"));
-        } catch (Exception ignored) { }
+        JSONObject saved = savedComputers.current();
+        if (saved != null) hasCachedWeb = Androidnet.hasCachedWebRelease(webCodeDirectory(), ConnectionStore.id(saved));
     }
 
     private void openCachedWeb() {
@@ -1368,7 +1519,7 @@ public final class MainActivity extends Activity {
         reconnectPaused = true;
         stopNetwork(true);
         try {
-            JSONObject saved = ConnectionStore.load(this);
+            JSONObject saved = savedComputers.current();
             if (saved == null) throw new Exception("missing computer");
             String localSecret = Invitation.credential();
             webGateway = Androidnet.newWebGateway(saved.getString("token"), localSecret);
@@ -1381,14 +1532,16 @@ public final class MainActivity extends Activity {
     }
 
     private boolean restoreComputer() {
-        if (reconnectPaused || busy || hasWebFailure() || testControl != null || invitation.length() > 0) return false;
+        if (reconnectPaused || addingComputer || busy || hasWebFailure() || testControl != null || invitation.length() > 0) return false;
         try {
-            JSONObject saved = ConnectionStore.load(this);
+            if (!credentialsReadable) throw new Exception("无法读取已保存的电脑凭据。");
+            JSONObject saved = savedComputers.current();
             if (saved == null) {
                 showSetup(); render();
                 return false;
             }
             rememberedComputer = true;
+            useSavedNetwork();
             failure = null;
             computerVerified = false;
             String address = saved.getString("endpoint"), credential = saved.getString("token"), pin = saved.optString("fingerprint", "");
@@ -1473,9 +1626,10 @@ public final class MainActivity extends Activity {
                     if (!approved) { scheduleApprovalPoll(); return; }
                     try {
                         if (!BuildConfig.TESTING || fingerprint != null) {
-                            ConnectionStore.save(this, endpoint, token, fingerprint, connectionRoutes, allowsEmbedded);
-                            rememberedComputer = true;
+                            JSONObject computer = ConnectionStore.computer(endpoint, token, fingerprint, connectionRoutes, allowsEmbedded, enrollmentState());
+                            saveComputers(savedComputers.save(computer, true));
                         }
+                        addingComputer = false;
                         claimID = null; paired = true; computerVerified = true; restoring = true;
                         if (visible) finishPairing(); else render();
                     } catch (Exception e) { fail(revision, "无法保存电脑凭据，请重试"); }
@@ -1575,13 +1729,15 @@ public final class MainActivity extends Activity {
         });
     }
     private void saveConnectionRoutes(JSONObject updated, String credential) throws Exception {
-        if (!rememberedComputer) return;
+        if (!Objects.equals(savedComputers.selected, credential)) return;
         org.json.JSONArray routes = updated == null ? null : updated.getJSONArray("endpoints");
         String nextRoutes = routes == null ? connectionRoutes : routes.toString();
         String nextPin = updated == null ? fingerprint : updated.getString("fingerprint");
         if (updatingConnection || !Objects.equals(connectionRoutes, nextRoutes) || !Objects.equals(fingerprint, nextPin)) {
             String savedEndpoint = routes == null ? endpoint : routes.getString(0);
-            ConnectionStore.save(this, savedEndpoint, credential, nextPin, nextRoutes, allowsEmbedded);
+            JSONObject computer = ConnectionStore.computer(savedEndpoint, credential, nextPin, nextRoutes, allowsEmbedded, enrollmentState());
+            computer.put("name", savedComputers.current().optString("name", null));
+            saveComputers(savedComputers.save(computer, false));
             fingerprint = nextPin;
             connectionRoutes = nextRoutes;
             updatingConnection = false;
@@ -1873,7 +2029,7 @@ public final class MainActivity extends Activity {
         if (revision != generation) return;
         boolean rejected = AUTHORIZATION_REJECTED.equals(message);
         boolean updateFailed = updatingConnection;
-        boolean wasPaired = rememberedComputer || (paired && claimID == null);
+        boolean wasPaired = !addingComputer && (rememberedComputer || (paired && claimID == null));
         boolean revoked = rejected && wasPaired && !updateFailed;
         if (!revoked && hasWebFailure()) return;
         if (!rejected && webGateway != null) {
@@ -1888,15 +2044,23 @@ public final class MainActivity extends Activity {
             if (visible) main.postDelayed(reconnectPoll, webLoaded ? health.checkInterval() : 5000);
             return;
         }
-        if (revoked) { closeWeb(); ConnectionStore.delete(this); rememberedComputer = false; Androidnet.clearWebCache(); disconnectNetwork(); }
-        else stopNetwork(true);
+        if (revoked && rememberedComputer) {
+            if (!forgetSelectedComputer()) return;
+        } else { stopNetwork(true); useSavedNetwork(); }
         if (revoked) showFailure(FailureKind.AUTHORIZATION, AUTHORIZATION_REJECTED);
         else if (rejected && updateFailed) showFailure(FailureKind.VERIFICATION, "新入口未接受现有授权，原连接已保留。");
         else showFailure(wasPaired ? kind : FailureKind.PAIRING, rejected ? "电脑未接受本次配对，请生成新的配对码。" : message == null ? "请重试。" : message);
         if (updateFailed) { reconnectPaused = true; return; }
         if (!BuildConfig.TESTING && visible) main.postDelayed(reconnectPoll, 5000);
     }); }
-    @Override protected void onActivityResult(int request, int result, Intent data) { super.onActivityResult(request, result, data); if (webFeatures != null && webFeatures.result(request, result, data)) return; if (request == 7 && result == RESULT_OK && data != null) { invitation.setText(data.getStringExtra("invitation")); main.post(this::pair); } }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (webFeatures != null && webFeatures.result(request, result, data)) return;
+        if ((request == SCAN_PAIR || request == SCAN_UPDATE) && result == RESULT_OK && data != null) {
+            String text = data.getStringExtra("invitation");
+            main.post(() -> { invitation.setText(text); pair(request == SCAN_UPDATE); });
+        }
+    }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == WebFeatures.MEDIA && webFeatures != null) webFeatures.grantMedia();

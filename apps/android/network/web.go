@@ -13,7 +13,7 @@ func SetWebCacheDirectory(directory string) error { return webgateway.SetWebCach
 func SetWebStorageDirectory(directory string) error {
 	return webgateway.SetWebStorageDirectory(directory)
 }
-func ClearWebCache() { webgateway.ClearWebCache() }
+func ClearComputerCache(directory, token string) { webgateway.ClearComputerCache(directory, token) }
 func HasCachedWebRelease(directory, token string) bool {
 	return webgateway.HasCachedRelease(directory, token)
 }

@@ -176,6 +176,46 @@ func TestClearWebCacheCancelsQueuedPersistence(t *testing.T) {
 	}
 }
 
+func TestClearComputerCacheLeavesOtherComputerOfflineData(t *testing.T) {
+	directory := t.TempDir()
+	if err := SetWebCacheDirectory(directory); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ClearWebCache()
+		sharedWebAssets.Lock()
+		sharedWebAssets.directory = ""
+		sharedWebAssets.Unlock()
+	})
+	first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	version := strings.Repeat("c", 64)
+	for _, token := range []string{first, second} {
+		assets := cachedWebTransport(nil, token).cache
+		if !writeWebAsset(assets.directory, "index", webAsset{body: []byte("code")}) {
+			t.Fatal("could not seed code cache")
+		}
+		release := releaseDirectoryAt(directory, token)
+		if err := os.MkdirAll(filepath.Join(release, version), 0700); err != nil {
+			t.Fatal(err)
+		}
+		for path, contents := range map[string]string{"current": version, filepath.Join(version, "index.html"): "html"} {
+			if err := os.WriteFile(filepath.Join(release, path), []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ClearComputerCache(directory, first)
+	if HasCachedRelease(directory, first) || !HasCachedRelease(directory, second) {
+		t.Fatal("forgetting one computer did not preserve the other offline document")
+	}
+	if _, ok := cachedWebTransport(nil, second).cache.load("index"); !ok {
+		t.Fatal("forgetting another computer removed current code cache")
+	}
+	if _, ok := cachedWebTransport(nil, first).cache.load("index"); ok {
+		t.Fatal("forgotten computer's code cache was retained")
+	}
+}
+
 func TestWebAssetReuseAcrossRoutesButNotAuthorizations(t *testing.T) {
 	ClearWebCache()
 	t.Cleanup(ClearWebCache)

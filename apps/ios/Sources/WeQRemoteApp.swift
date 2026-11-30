@@ -49,8 +49,12 @@ struct RemoteView: View {
     @ObservedObject var network: EmbeddedNetwork
     @Environment(\.scenePhase) private var scenePhase
     @State private var scanning = false
+    @State private var scannerUpdatesConnection = false
     @State private var cameraError = false
-    @State private var confirmingDelete = false
+    @State private var deletingComputer: SavedConnection?
+    @State private var renamingComputer: SavedConnection?
+    @State private var renameText = ""
+    @State private var renameFailed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var pairingTask: Task<Void, Never>?
@@ -105,6 +109,9 @@ struct RemoteView: View {
     private var detailsSheet: some View {
         NavigationStack {
             List {
+                if showsWebPage || model.openingCachedWeb {
+                    Section("电脑") { computerChoices }
+                }
                 Section("连接详情") {
                     Text(model.connectionDetails).font(.subheadline).textSelection(.enabled)
                     if model.paired && model.failure?.kind.retriesWeb != true {
@@ -120,7 +127,7 @@ struct RemoteView: View {
                         Button("断开连接") {
                             model.showingDetails = false
                             model.disconnect()
-                            Task { await network.stop() }
+                            network.beginStop()
                         }
                     }
                     Toggle("启动 App 时自动连接", isOn: Binding(get: { model.autoConnectOnLaunch }, set: { model.setAutoConnectOnLaunch($0) }))
@@ -244,7 +251,7 @@ struct RemoteView: View {
         .task { if EmbeddedNetwork.integrationControl != nil { await network.start() } }
         .sheet(isPresented: $scanning) {
             NavigationStack {
-                ScannerView(onScan: { model.invitationText = $0; scanning = false; pair() }, onError: { scanning = false; cameraError = true })
+                ScannerView(onScan: { model.invitationText = $0; scanning = false; pair(updating: scannerUpdatesConnection) }, onError: { scanning = false; cameraError = true })
                     .ignoresSafeArea(edges: .bottom)
                     .navigationTitle("扫描配对码").navigationBarTitleDisplayMode(.inline)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { scanning = false } } }
@@ -252,20 +259,26 @@ struct RemoteView: View {
         }
         .alert("相机不可用", isPresented: $cameraError) { Button("好", role: .cancel) {} }
             message: { Text("可在系统设置中允许相机访问，或粘贴电脑的配对链接。") }
-        .alert("删除电脑？", isPresented: $confirmingDelete) {
+        .alert("删除电脑？", isPresented: Binding(get: { deletingComputer != nil }, set: { if !$0 { deletingComputer = nil } }), presenting: deletingComputer) { computer in
             Button("取消", role: .cancel) {}
-            Button("删除电脑", role: .destructive) { model.forget() }
-        } message: { Text("将清除本机保存的电脑连接，下次需要重新扫码并在电脑上批准。电脑上的设备授权不会撤销。") }
+            Button("删除电脑", role: .destructive) { model.forget(id: computer.id) }
+        } message: { computer in
+            Text("将移除本机的「\(computer.label)」和对应缓存。电脑上的设备授权不会撤销。")
+        }
+        .alert("重命名电脑", isPresented: Binding(get: { renamingComputer != nil }, set: { if !$0 { renamingComputer = nil } }), presenting: renamingComputer) { computer in
+            TextField(computer.address, text: $renameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                do { try model.renameComputer(computer.id, to: renameText) }
+                catch { renameFailed = true }
+            }
+        }
+        .alert("无法保存电脑名称", isPresented: $renameFailed) { Button("好", role: .cancel) {} }
     }
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(accent)
-                .frame(width: 30, height: 30)
-                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
-                .accessibilityHidden(true)
+            computerMenu
             Text("WeQ Remote")
                 .font(.headline)
                 .lineLimit(1)
@@ -275,6 +288,54 @@ struct RemoteView: View {
             if showsNativeMenu { Color.clear.frame(width: 44, height: 44) }
             else { connectionMenu(label: "更多") }
         }
+    }
+
+    @ViewBuilder private var computerChoices: some View {
+        ForEach(model.savedComputers.computers) { computer in
+            let current = computer.id == model.savedComputers.selectedID
+            Button {
+                guard !current else { return }
+                model.showingDetails = false
+                Task { await model.switchComputer(computer.id) }
+            } label: {
+                Label(computer.label, systemImage: current ? "checkmark" : "desktopcomputer")
+            }
+            .accessibilityAddTraits(current ? .isSelected : [])
+            .disabled(model.pairingInProgress)
+        }
+        Button {
+            model.showingDetails = false
+            model.beginAddingComputer()
+        } label: { Label("添加电脑", systemImage: "plus") }
+        .disabled(model.pairingInProgress || model.addingComputer)
+    }
+
+    private var computerMenu: some View {
+        Menu {
+            Section { computerChoices }
+            if let computer = model.selectedComputer, !model.addingComputer {
+                Section {
+                    Button { Task { await scan(updating: true) } } label: { Label("更新连接资料", systemImage: "qrcode.viewfinder") }
+                    Button {
+                        renameText = computer.name ?? ""
+                        renamingComputer = computer
+                    } label: { Label("重命名当前电脑", systemImage: "pencil") }
+                    Button(role: .destructive) { deletingComputer = computer } label: { Label("删除当前电脑", systemImage: "trash") }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "desktopcomputer").font(.system(size: 15, weight: .semibold))
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(accent)
+            .frame(width: 44, height: 30)
+            .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("切换电脑")
+        .accessibilityIdentifier("computerMenu")
     }
 
     private func connectionMenu(label: String) -> some View {
@@ -301,7 +362,7 @@ struct RemoteView: View {
 
     private var statusText: String {
         if model.code != nil { return "等待批准" }
-        if model.rememberedComputer || model.paired { return "已配对" }
+        if !model.addingComputer && (model.rememberedComputer || model.paired) { return "已配对" }
         if loadingStage != nil { return "连接中" }
         return "未配对"
     }
@@ -313,7 +374,8 @@ struct RemoteView: View {
     private var heroTitle: String {
         if let stage = loadingStage { return stage }
         if let failure = model.failure { return failure.kind.title }
-        if model.rememberedComputer { return "我的电脑" }
+        if model.addingComputer { return "添加电脑" }
+        if let computer = model.selectedComputer { return computer.label }
         return "连接电脑"
     }
 
@@ -326,7 +388,9 @@ struct RemoteView: View {
         }
         if model.busy { return model.computerAddress ?? "正在准备与电脑的连接" }
         if model.error != nil { return model.computerAddress ?? "" }
-        if model.rememberedComputer { return model.computerAddress ?? "已保存上次配对的电脑" }
+        if !model.addingComputer, let computer = model.selectedComputer {
+            return computer.name == nil ? "已保存的电脑" : computer.address
+        }
         return "在电脑上的 WeQ 生成配对码，扫码或粘贴链接即可连接"
     }
 
@@ -443,7 +507,13 @@ struct RemoteView: View {
     @ViewBuilder private var dock: some View {
         let showsCachedWeb = model.hasCachedWeb && !model.isConnecting
         VStack(spacing: 12) {
-            if model.rememberedComputer || model.isConnecting {
+            if model.addingComputer {
+                if canPair { scanButton; linkField }
+                Button("取消添加电脑") {
+                    pairingTask?.cancel()
+                    model.cancelAddingComputer()
+                }.frame(minHeight: 44)
+            } else if model.rememberedComputer || model.isConnecting {
                 reconnectRow
                 if model.rememberedComputer {
                     // 为缓存入口保留位置，连接与停止使用同一行。
@@ -465,7 +535,7 @@ struct RemoteView: View {
     }
 
     private var canPair: Bool {
-        model.code == nil && !model.rememberedComputer && !model.paired
+        model.code == nil && (model.addingComputer || !model.rememberedComputer) && !model.paired
     }
 
     private var scanButton: some View {
@@ -519,42 +589,21 @@ struct RemoteView: View {
     }
 
     private var reconnectRow: some View {
-        HStack(spacing: 12) {
-            if model.rememberedComputer {
-                Button { Task { await scan() } } label: {
-                    Image(systemName: "qrcode.viewfinder").font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(accent)
-                        .frame(width: 52, height: 52)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5))
-                }
-                .accessibilityLabel("扫码更新连接")
-                .accessibilityIdentifier("updateConnection")
+        Button {
+            if model.isConnecting { stopConnection() }
+            else if model.canReloadFailedWeb { model.reloadFailedWeb() }
+            else { pairingTask = Task { await model.connectFromHome() } }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: reconnectIcon).font(.system(size: 15, weight: .semibold))
+                Text(reconnectTitle).font(.headline)
             }
-            Button {
-                if model.isConnecting { stopConnection() }
-                else if model.canReloadFailedWeb { model.reloadFailedWeb() }
-                else { pairingTask = Task { await model.connectFromHome() } }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: reconnectIcon).font(.system(size: 15, weight: .semibold))
-                    Text(reconnectTitle).font(.headline)
-                }
-                .foregroundStyle(accent)
-                .frame(maxWidth: .infinity, minHeight: 52)
-                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-            }
-            .buttonStyle(PressableButtonStyle(reduceMotion: reduceMotion))
-            .accessibilityIdentifier("connectComputer")
-            Button(role: .destructive) { confirmingDelete = true } label: {
-                Image(systemName: "trash").font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(Color(uiColor: .systemRed))
-                    .frame(width: 52, height: 52)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5))
-            }
-            .accessibilityLabel("删除电脑")
+            .foregroundStyle(accent)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
         }
+        .buttonStyle(PressableButtonStyle(reduceMotion: reduceMotion))
+        .accessibilityIdentifier("connectComputer")
     }
 
     private var reconnectTitle: String {
@@ -568,17 +617,18 @@ struct RemoteView: View {
         return model.isConnecting ? "stop.fill" : "arrow.right"
     }
 
-    private func pair() { pairingTask = Task { await model.pair() } }
+    private func pair(updating: Bool = false) { pairingTask = Task { await model.pair(updating: updating) } }
 
     private func stopConnection() {
         pairingTask?.cancel()
         model.disconnect()
-        pairingTask = Task { await network.stop() }
+        network.beginStop()
     }
 
-    private func scan() async {
+    private func scan(updating: Bool = false) async {
         pairingTask?.cancel()
-        if model.rememberedComputer {
+        scannerUpdatesConnection = updating
+        if updating {
             model.disconnect()
         } else { model.preparePairing() }
         let allowed = await AVCaptureDevice.requestAccess(for: .video)

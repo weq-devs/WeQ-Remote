@@ -47,6 +47,9 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var webDownload: WebDownloadProgress?
     @Published private(set) var webDevelopmentProgress: WebDevelopmentProgress?
     @Published private(set) var rememberedComputer = false
+    @Published private(set) var savedComputers = SavedComputers()
+    @Published private(set) var addingComputer = false
+    var selectedComputer: SavedConnection? { savedComputers.selected }
     @Published private(set) var hasCachedWeb = false
     @Published private(set) var autoConnectOnLaunch = UserDefaults.standard.object(forKey: "autoConnectOnLaunch") as? Bool ?? true
     @Published private(set) var syncComputerThemeAccent = UserDefaults.standard.object(forKey: "syncComputerThemeAccent") as? Bool ?? true
@@ -84,6 +87,7 @@ final class RemoteModel: ObservableObject {
     private var healthEpoch = 0
     private var connectionRecovery = 0
     private var networkCostMonitorID: UUID?
+    private var credentialsReadable = true
 
     func monitorConnectionHealth() async {
         let costID = UUID()
@@ -224,7 +228,7 @@ final class RemoteModel: ObservableObject {
     var connectionDetails: String {
         let checked = health.checkedAt?.formatted(date: .omitted, time: .standard) ?? "尚未验证"
         let latency = health.latency.map { "\($0) ms" } ?? "—"
-        return "连接：\(api == nil ? "未连接" : health.status)\n电脑：\(api?.endpoint.absoluteString ?? "未选择")\n连接方式：\(connectionRoute)\nTailscale：\(tailscaleStatus)\n最近成功：\(checked)\n请求耗时：\(latency)\n\(versionInfo)"
+        return "连接：\(api == nil ? "未连接" : health.status)\n电脑：\(api?.endpoint.absoluteString ?? selectedComputer?.label ?? "未选择")\n连接方式：\(connectionRoute)\nTailscale：\(tailscaleStatus)\n最近成功：\(checked)\n请求耗时：\(latency)\n\(versionInfo)"
     }
 
     func checkUpdates() async {
@@ -285,7 +289,59 @@ final class RemoteModel: ObservableObject {
     }
 
     private func updateCachedWebAvailability() {
-        hasCachedWeb = rememberedComputer && (try? SavedConnection.load()).map { network.hasCachedWeb(token: $0.token) } == true
+        hasCachedWeb = selectedComputer.map { network.hasCachedWeb(token: $0.token) } == true
+    }
+
+    private func persistComputers(_ updated: SavedComputers) throws {
+        guard credentialsReadable else { throw RemoteError.credential }
+        try updated.persist()
+        savedComputers = updated
+        rememberedComputer = updated.selected != nil
+        updateCachedWebAvailability()
+    }
+
+    private func saveComputer(_ computer: SavedConnection, select: Bool = false) throws {
+        var updated = savedComputers
+        updated.save(computer, select: select)
+        try persistComputers(updated)
+    }
+
+    func beginAddingComputer() {
+        guard !pairingInProgress else { return }
+        disconnect()
+        addingComputer = true
+    }
+
+    func cancelAddingComputer() {
+        disconnect()
+        addingComputer = false
+        network.beginStop()
+        network.useEnrollmentState(selectedComputer?.enrollmentState)
+    }
+
+    private func selectComputer(_ id: String) throws {
+        guard savedComputers.computers.contains(where: { $0.id == id }) else { throw RemoteError.credential }
+        var updated = savedComputers
+        updated.select(id)
+        try persistComputers(updated)
+        disconnect()
+        addingComputer = false
+        network.useEnrollmentState(selectedComputer?.enrollmentState)
+    }
+
+    func switchComputer(_ id: String) async {
+        guard id != savedComputers.selectedID, !pairingInProgress else { return }
+        do { try selectComputer(id) }
+        catch { showConnectionFailure(error); return }
+        resumeReconnect()
+        await reconnect(manually: true)
+    }
+
+    func renameComputer(_ id: String, to text: String) throws {
+        guard var computer = savedComputers.computers.first(where: { $0.id == id }) else { return }
+        let name = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        computer.name = name.isEmpty ? nil : name
+        try saveComputer(computer)
     }
 
     func connectFromHome() async {
@@ -301,7 +357,7 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
-            guard let saved = try SavedConnection.load(), let session = try await network.webSession(token: saved.token, themeAccent: webThemeAccent) else {
+            guard let saved = selectedComputer, let session = try await network.webSession(token: saved.token, themeAccent: webThemeAccent) else {
                 throw RemoteError.response
             }
             guard generation == revision, !Task.isCancelled else {
@@ -356,7 +412,7 @@ final class RemoteModel: ObservableObject {
     }
 
     func reconnect(manually: Bool = false) async {
-        guard !reconnectPaused, !busy, polling == nil else { return }
+        guard !reconnectPaused, !addingComputer, !busy, polling == nil else { return }
         guard manually || failure?.kind.retriesWeb != true else { return }
         if !webReady { failure = nil; checkedAt = nil }
         if api != nil { await refresh(); return }
@@ -364,11 +420,13 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
-            guard let saved = try SavedConnection.load() else {
+            guard credentialsReadable else { throw RemoteError.credential }
+            guard let saved = selectedComputer else {
                 rememberedComputer = false
                 return
             }
             rememberedComputer = true
+            network.useEnrollmentState(saved.enrollmentState)
             message = "正在连接电脑"
             let selection = try await selectConnection(saved.endpoints ?? [saved.endpoint], pin: saved.routeFingerprint ?? saved.fingerprint, probe: restoreProbe(for: saved.endpoints), token: saved.token)
             guard generation == revision else { selection.api.session.invalidateAndCancel(); return }
@@ -380,7 +438,7 @@ final class RemoteModel: ObservableObject {
             computerAddress = selection.api.endpoint.host
             paired = true
             await refresh(verified: selection)
-            if !connected { api?.session.invalidateAndCancel(); api = nil }
+            if generation == revision, !connected { api?.session.invalidateAndCancel(); api = nil }
         } catch {
             if generation == revision, !Task.isCancelled {
                 if case RemoteError.unauthorized = error { fail(error) }
@@ -544,27 +602,29 @@ final class RemoteModel: ObservableObject {
         message = failure?.kind.title ?? "网页加载失败"
     }
 
-    func forget() {
-        let saved = try? SavedConnection.load()
-        network.clearWebCache()
-        network.webDataStore.clearBusinessCache(token: saved?.token)
-        network.webDataStore.clear()
-        if let saved {
-            for endpoint in saved.endpoints ?? [saved.endpoint] {
-                let pin = endpoint.scheme == "https" ? saved.routeFingerprint ?? saved.fingerprint : nil
-                _ = network.webDataStore.dataStore(endpoint: endpoint, token: saved.token, fingerprint: pin)
-                network.webDataStore.clear()
-            }
-        }
-        SavedConnection.delete()
-        rememberedComputer = false
+    @discardableResult
+    func forget(id: String? = nil) -> Bool {
+        guard let saved = selectedComputer, id == nil || saved.id == id else { return false }
+        var updated = savedComputers
+        updated.removeSelected()
         disconnect()
-        Task { await network.stop() }
+        do { try persistComputers(updated) }
+        catch {
+            showConnectionFailure(error)
+            return false
+        }
+        network.clearWebCache(for: saved)
+        network.beginStop()
+        network.useEnrollmentState(selectedComputer?.enrollmentState)
+        return true
     }
 
     init(network: EmbeddedNetwork) {
         self.network = network
-        rememberedComputer = (try? SavedConnection.load()) != nil
+        do { savedComputers = try SavedComputers.load(legacyEnrollmentState: EmbeddedNetwork.legacyEnrollmentState) }
+        catch { credentialsReadable = false }
+        rememberedComputer = selectedComputer != nil
+        network.useEnrollmentState(selectedComputer?.enrollmentState)
         reconnectPaused = !autoConnectOnLaunch
         updateCachedWebAvailability()
     }
@@ -585,11 +645,31 @@ final class RemoteModel: ObservableObject {
 
     var testMode: Bool { testEndpoint != nil }
 
-    func pair() async {
+    func pair(updating: Bool = false) async {
         guard !pairingInProgress else { return }
-        if rememberedComputer {
-            await updateConnection()
+        guard credentialsReadable else { showConnectionFailure(RemoteError.credential); return }
+        let text = invitationText
+        let invitation: PairingInvitation
+        do {
+            invitation = try PairingInvitation(text)
+            let match = updating ? selectedComputer : savedComputers.matching(invitation)
+            if let match {
+                if match.id != savedComputers.selectedID {
+                    try selectComputer(match.id)
+                }
+                addingComputer = false
+                invitationText = text
+                await updateConnection()
+                return
+            }
+            if updating { return }
+        } catch {
+            failure = .init(kind: .pairing, detail: error.localizedDescription)
             return
+        }
+        if rememberedComputer {
+            disconnect()
+            addingComputer = true
         }
         preparePairing()
         guard !busy, polling == nil else { return }
@@ -599,8 +679,8 @@ final class RemoteModel: ObservableObject {
         let generation = revision
         defer { if generation == revision { submittingPairing = false; busy = false } }
         do {
-            let invitation = try PairingInvitation(invitationText)
             invitationText = ""
+            network.useEnrollmentState(selectedComputer?.enrollmentState)
             if invitation.fingerprint != nil && !invitation.isMultiRoute { await network.stop() }
             if let authKey = invitation.authKey {
                 guard !testMode, let expiresAt = invitation.expiresAt else { throw RemoteError.enrollment }
@@ -645,12 +725,15 @@ final class RemoteModel: ObservableObject {
             pendingClaim = claim
             startApprovalPolling()
         } catch is CancellationError {} catch {
-            if generation == revision { failure = .init(kind: .pairing, detail: error.localizedDescription) }
+            if generation == revision {
+                network.useEnrollmentState(selectedComputer?.enrollmentState)
+                failure = .init(kind: .pairing, detail: error.localizedDescription)
+            }
         }
     }
 
     private func updateConnection() async {
-        guard !busy, polling == nil else { return }
+        guard polling == nil else { return }
         let text = invitationText
         disconnect()
         busy = true
@@ -658,7 +741,8 @@ final class RemoteModel: ObservableObject {
         let generation = revision
         defer { if generation == revision { busy = false } }
         do {
-            guard let saved = try SavedConnection.load() else { throw RemoteError.credential }
+            guard let saved = selectedComputer else { throw RemoteError.credential }
+            network.useEnrollmentState(saved.enrollmentState)
             let invitation = try PairingInvitation(text)
             // 更新连接时明确应用新 Key，即使随后局域网入口先响应也保留新入网身份。
             if let key = invitation.authKey, let expiry = invitation.expiresAt {
@@ -670,8 +754,8 @@ final class RemoteModel: ObservableObject {
             var adopted = false
             defer { if !adopted { selection.api.session.invalidateAndCancel() } }
             guard generation == revision else { throw CancellationError() }
-            let updated = try saved.updatingRoutes(from: invitation, selected: selection.api.endpoint)
-            try updated.save()
+            let updated = try saved.updatingRoutes(from: invitation, selected: selection.api.endpoint, enrollmentState: network.stateName)
+            try saveComputer(updated)
             api = selection.api
             adopted = true
             credential = try DeviceCredential(token: updated.token)
@@ -685,6 +769,7 @@ final class RemoteModel: ObservableObject {
             await refresh(verified: selection)
         } catch is CancellationError {} catch {
             if generation == revision {
+                network.useEnrollmentState(selectedComputer?.enrollmentState)
                 if case RemoteError.unauthorized = error {
                     failure = .init(kind: .verification, detail: "新入口未接受现有授权，原连接已保留。")
                 } else { showConnectionFailure(error) }
@@ -716,9 +801,14 @@ final class RemoteModel: ObservableObject {
                 return try await api.request("v1/pair/\(claim.id.uuidString.lowercased())", token: credential.token, timeout: 3)
             })
             guard generation == revision, !Task.isCancelled, let api, let credential else { return }
-            if !testMode && (EmbeddedNetwork.integrationControl == nil || ProcessInfo.processInfo.arguments.contains("--remote-keep-credential")) { try SavedConnection(endpoint: api.endpoint, token: credential.token, fingerprint: fingerprint, endpoints: endpoints, routeFingerprint: routeFingerprint).save() }
+            if !testMode && (EmbeddedNetwork.integrationControl == nil || ProcessInfo.processInfo.arguments.contains("--remote-keep-credential")) {
+                try saveComputer(SavedConnection(endpoint: api.endpoint, token: credential.token, fingerprint: fingerprint,
+                    endpoints: endpoints, routeFingerprint: routeFingerprint, allowsEmbedded: allowsEmbedded,
+                    enrollmentState: network.stateName), select: true)
+            }
             paired = true
             rememberedComputer = !testMode
+            addingComputer = false
             reconnectPaused = false
             pendingClaim = nil
             code = nil
@@ -726,6 +816,7 @@ final class RemoteModel: ObservableObject {
         } catch is CancellationError {} catch {
             if generation == revision, !Task.isCancelled {
                 disconnect()
+                network.useEnrollmentState(selectedComputer?.enrollmentState)
                 failure = .init(kind: .pairing, detail: error.localizedDescription)
             }
         }
@@ -749,7 +840,7 @@ final class RemoteModel: ObservableObject {
                 release: release, accountEntry: status?.webAccountEntry == true, themeAccent: webThemeAccent) {
                 guard generation == revision, !Task.isCancelled else {
                     session.close()
-                    network.closeWeb()
+                    if generation == revision { network.closeWeb() }
                     throw CancellationError()
                 }
                 adoptWebSession(session)
@@ -759,15 +850,16 @@ final class RemoteModel: ObservableObject {
     }
 
     private func refreshConnectionRoutes(_ catalog: RemoteConnectionRoutes?, active: URL, token: String) {
-        guard rememberedComputer, !testMode,
+        guard selectedComputer?.token == token, !testMode,
               EmbeddedNetwork.integrationControl == nil || ProcessInfo.processInfo.arguments.contains("--remote-keep-credential"),
               let catalog,
               let routes = catalog.updatedEndpoints(active: active, knownPin: routeFingerprint ?? fingerprint, allowsEmbedded: allowsEmbedded),
               endpoints != routes || routeFingerprint != catalog.fingerprint else { return }
         let updated = SavedConnection(endpoint: active, token: token,
                                       fingerprint: active.scheme == "https" ? catalog.fingerprint : nil,
-                                      endpoints: routes, routeFingerprint: catalog.fingerprint, allowsEmbedded: allowsEmbedded)
-        do { try updated.save() } catch { return }
+                                      endpoints: routes, routeFingerprint: catalog.fingerprint, allowsEmbedded: allowsEmbedded,
+                                      enrollmentState: selectedComputer?.enrollmentState, name: selectedComputer?.name)
+        do { try saveComputer(updated) } catch { return }
         endpoints = routes
         routeFingerprint = catalog.fingerprint
     }
@@ -911,7 +1003,9 @@ final class RemoteModel: ObservableObject {
         connectionFailed()
         connected = false
         if case RemoteError.unauthorized = error {
-            forget()
+            if let selectedComputer, credential == nil || credential?.token == selectedComputer.token {
+                guard forget() else { return }
+            } else { disconnect() }
             failure = .init(kind: .authorization, detail: error.localizedDescription)
         } else if error is RemoteWebStartupError {
             failWebLoad(error)
@@ -924,6 +1018,7 @@ final class RemoteModel: ObservableObject {
     func disconnect() {
         healthEpoch += 1
         acceptThemeAccent(nil)
+        network.dataSaverMode = "auto"
         connectionRecovery = 0
         eventCheck?.cancel()
         eventCheck = nil

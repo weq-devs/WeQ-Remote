@@ -25,13 +25,14 @@ enum WebSmoke {
         try? FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
         func stage(_ value: String) { try? Data(value.utf8).write(to: output.deletingLastPathComponent().appendingPathComponent("web-smoke-stage.txt"), options: .atomic) }
         stage("started")
+        var pairedID: String?
         do {
             let base = URL(string: "http://127.0.0.1:45198")!
             if ProcessInfo.processInfo.arguments.contains("--remote-reconnect-only") {
                 model.resumeReconnect()
                 await model.reconnect()
                 stage("cold-reconnected")
-                guard let session = model.webSession else { throw SmokeFailure.pairing }
+                guard let session = model.webSession, let id = model.selectedComputer?.id else { throw SmokeFailure.pairing }
                 try await wait(session.view, contains: "Web 已连接")
                 try await wait(session.view, contains: "WebSocket 已连接")
                 let (countData, _) = try await URLSession.shared.data(from: base.appendingPathComponent("test/devices"))
@@ -40,18 +41,13 @@ enum WebSmoke {
                 var revoke = URLRequest(url: base.appendingPathComponent("test/revoke")); revoke.httpMethod = "POST"
                 _ = try await URLSession.shared.data(for: revoke)
                 try await wait(session.view, contains: "授权已撤销")
-                SavedConnection.delete()
+                model.forget(id: id)
                 try JSONSerialization.data(withJSONObject: ["passed": true, "checks": ["cold launch from Keychain", "no new pairing", "HTTP + WebSocket", "revocation"]]).write(to: output, options: .atomic)
                 return
             }
             if !lan {
-            await network.start()
-            for _ in 0..<60 {
-                await network.refresh()
-                if network.connected { break }
-                try await Task.sleep(for: .seconds(1))
-            }
-            guard network.connected else { throw SmokeFailure.network }
+                await network.start()
+                guard network.connected else { throw SmokeFailure.network }
             }
             let (data, _) = try await URLSession.shared.data(from: base.appendingPathComponent("test/invitation"))
             let invitation = try JSONDecoder().decode(Invitation.self, from: data)
@@ -72,6 +68,7 @@ enum WebSmoke {
                 try await Task.sleep(for: .milliseconds(500))
             }
             guard let session = model.webSession else { throw SmokeFailure.pairing }
+            if lan { pairedID = model.selectedComputer?.id }
             stage("web-created")
             try await wait(session.view, contains: "WebSocket 已连接")
             try await wait(session.view, contains: "Web 已连接")
@@ -101,10 +98,10 @@ enum WebSmoke {
             stage("revoked")
             try await wait(session.view, contains: "订阅已断开")
             try await wait(session.view, contains: "授权已撤销")
-            if lan { SavedConnection.delete() }
+            if let pairedID { model.forget(id: pairedID) }
             try JSONSerialization.data(withJSONObject: ["passed": true, "checks": [lan ? "LAN TLS pin + saved credential reconnect" : "embedded TS", "same session + DOM after suspend/resume", "WKWebView HTTP", "WebSocket", "revocation"]]).write(to: output, options: .atomic)
         } catch {
-            if lan { SavedConnection.delete() }
+            if let pairedID { model.forget(id: pairedID) }
             // 不把 SDK 错误描述、邀请或凭据写入测试文件。
             try? JSONSerialization.data(withJSONObject: ["passed": false, "stage": String(describing: error as? SmokeFailure ?? .web)]).write(to: output, options: .atomic)
         }

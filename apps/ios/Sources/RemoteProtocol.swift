@@ -128,30 +128,38 @@ struct DeviceCredential {
     }
 }
 
-struct SavedConnection: Codable {
+struct SavedConnection: Codable, Identifiable {
     let endpoint: URL
     let token: String
     let fingerprint: String?
     let endpoints: [URL]?
     let routeFingerprint: String?
     let allowsEmbedded: Bool?
+    let enrollmentState: String?
+    var name: String?
+    var id: String { token }
+    var label: String { name ?? address }
+    var address: String { endpoint.host.map { host in endpoint.port.map { "\(host):\($0)" } ?? host } ?? endpoint.absoluteString }
     var canUseEmbedded: Bool {
         allowsEmbedded ?? (endpoints ?? [endpoint]).contains(where: PairingInvitation.isTailnetEndpoint)
     }
 
     init(endpoint: URL, token: String, fingerprint: String?, endpoints: [URL]? = nil,
-         routeFingerprint: String? = nil, allowsEmbedded: Bool? = nil) {
+         routeFingerprint: String? = nil, allowsEmbedded: Bool? = nil, enrollmentState: String? = nil, name: String? = nil) {
         self.endpoint = endpoint; self.token = token; self.fingerprint = fingerprint
         self.endpoints = endpoints; self.routeFingerprint = routeFingerprint
         self.allowsEmbedded = allowsEmbedded
+        self.enrollmentState = enrollmentState
+        self.name = name
     }
 
-    func updatingRoutes(from invitation: PairingInvitation, selected endpoint: URL) throws -> SavedConnection {
+    func updatingRoutes(from invitation: PairingInvitation, selected endpoint: URL, enrollmentState: String? = nil) throws -> SavedConnection {
         guard invitation.endpoints.contains(endpoint) else { throw RemoteError.invitation }
         let updated = SavedConnection(endpoint: endpoint, token: token,
                                       fingerprint: endpoint.scheme == "https" ? invitation.fingerprint : nil,
                                       endpoints: invitation.isMultiRoute ? invitation.endpoints : nil,
-                                      routeFingerprint: invitation.isMultiRoute ? invitation.fingerprint : nil)
+                                      routeFingerprint: invitation.isMultiRoute ? invitation.fingerprint : nil,
+                                      enrollmentState: enrollmentState, name: name)
         try updated.validate()
         return updated
     }
@@ -166,22 +174,70 @@ struct SavedConnection: Codable {
                   routeFingerprint?.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil,
                   fingerprint == (endpoint.scheme == "https" ? routeFingerprint : nil) else { throw RemoteError.credential }
         } else if routeFingerprint != nil { throw RemoteError.credential }
+        if let enrollmentState, enrollmentState.range(of: "\\AWeQRemoteNetwork-Enrolled-[a-f0-9]{64}\\z", options: .regularExpression) == nil {
+            throw RemoteError.credential
+        }
+    }
+}
+
+struct SavedComputers: Codable {
+    private(set) var computers: [SavedConnection] = []
+    private(set) var selectedID: String?
+    var selected: SavedConnection? { computers.first { $0.id == selectedID } }
+
+    mutating func save(_ computer: SavedConnection, select: Bool) {
+        if let index = computers.firstIndex(where: { $0.id == computer.id }) { computers[index] = computer }
+        else { computers.append(computer) }
+        if select || selectedID == nil { selectedID = computer.id }
+    }
+
+    mutating func select(_ id: String) {
+        if computers.contains(where: { $0.id == id }) { selectedID = id }
+    }
+
+    mutating func removeSelected() {
+        computers.removeAll { $0.id == selectedID }
+        selectedID = computers.first?.id
+    }
+
+    func matching(_ invitation: PairingInvitation) -> SavedConnection? {
+        guard let fingerprint = invitation.fingerprint else { return nil }
+        let matches = computers.filter {
+            fingerprint == ($0.routeFingerprint ?? $0.fingerprint)
+        }
+        return matches.first(where: { $0.id == selectedID }) ?? (matches.count == 1 ? matches.first : nil)
+    }
+
+    static func decode(_ data: Data, legacyEnrollmentState: String?) throws -> SavedComputers {
+        let decoder = JSONDecoder()
+        if let catalog = try? decoder.decode(Self.self, from: data) {
+            guard Set(catalog.computers.map(\.id)).count == catalog.computers.count,
+                  catalog.selected != nil || (catalog.computers.isEmpty && catalog.selectedID == nil) else { throw RemoteError.credential }
+            for computer in catalog.computers { try computer.validate() }
+            return catalog
+        }
+        let legacy = try decoder.decode(SavedConnection.self, from: data)
+        let migrated = SavedConnection(endpoint: legacy.endpoint, token: legacy.token, fingerprint: legacy.fingerprint,
+            endpoints: legacy.endpoints, routeFingerprint: legacy.routeFingerprint, allowsEmbedded: legacy.allowsEmbedded,
+            enrollmentState: legacyEnrollmentState)
+        try migrated.validate()
+        var catalog = Self()
+        catalog.save(migrated, select: true)
+        return catalog
     }
 
     private static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "io.github.weqdevs.remote.connection", kSecAttrAccount as String: "computer"] }
-    static func load() throws -> SavedConnection? {
+    static func load(legacyEnrollmentState: String?) throws -> Self {
         var query = query; query[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &value)
-        if status == errSecItemNotFound { return nil }
+        if status == errSecItemNotFound { return Self() }
         guard status == errSecSuccess, let data = value as? Data else { throw RemoteError.credential }
-        let saved = try JSONDecoder().decode(Self.self, from: data)
-        try saved.validate()
-        return saved
+        return try decode(data, legacyEnrollmentState: legacyEnrollmentState)
     }
-    func save() throws {
-        try validate()
+    func persist() throws {
+        for computer in computers { try computer.validate() }
         let data = try JSONEncoder().encode(self)
         let status = SecItemUpdate(Self.query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
@@ -190,7 +246,6 @@ struct SavedConnection: Codable {
             guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else { throw RemoteError.credential }
         } else if status != errSecSuccess { throw RemoteError.credential }
     }
-    static func delete() { SecItemDelete(query as CFDictionary) }
 }
 
 struct RemoteConnectionRoutes: Decodable {

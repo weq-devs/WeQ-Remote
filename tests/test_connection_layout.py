@@ -59,11 +59,9 @@ class ConnectionLayoutTests(unittest.TestCase):
         self.assertIn('.font(.body)', field)
         self.assertIn('.frame(width: 44, height: 44)\n                        .contentShape(Rectangle())', field)
 
-    def test_saved_computer_actions_and_update_do_not_repair(self):
+    def test_connection_update_does_not_repair(self):
         ios = (ROOT / 'apps/ios/Sources/WeQRemoteApp.swift').read_text()
         row = ios.split('private var reconnectRow:', 1)[1].split('private func pair()', 1)[0]
-        self.assertLess(row.index('qrcode.viewfinder'), row.index('Text(reconnectTitle)'))
-        self.assertLess(row.index('Text(reconnectTitle)'), row.index('"trash"'))
         self.assertIn('stopConnection()', row)
         self.assertIn('model.connectFromHome()', row)
         model = (ROOT / 'apps/ios/Sources/RemoteModel.swift').read_text()

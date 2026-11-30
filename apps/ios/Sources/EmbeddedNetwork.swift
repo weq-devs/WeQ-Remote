@@ -41,14 +41,23 @@ final class EmbeddedNetwork: ObservableObject {
     private var closing: Task<Void, Never>?
     private let controlURL: String
     private var enrollmentKey: String?
-    private var stateName: String?
+    private(set) var stateName: String?
     let webDataStore = RemoteWebDataStore()
+
+    static var legacyEnrollmentState: String? {
+        guard let saved = UserDefaults.standard.string(forKey: "enrollmentState"),
+              saved.range(of: "\\AWeQRemoteNetwork-Enrolled-[a-f0-9]{64}\\z", options: .regularExpression) != nil else { return nil }
+        return saved
+    }
 
     init(controlURL: String? = nil) {
         self.controlURL = controlURL ?? Self.integrationControl ?? kDefaultControlURL
-        if self.controlURL == kDefaultControlURL,
-           let saved = UserDefaults.standard.string(forKey: "enrollmentState"),
-           saved.range(of: "\\AWeQRemoteNetwork-Enrolled-[a-f0-9]{64}\\z", options: .regularExpression) != nil { stateName = saved }
+    }
+
+    func useEnrollmentState(_ state: String?) {
+        guard controlURL == kDefaultControlURL, stateName != state else { return }
+        beginStop()
+        stateName = state
     }
 
     static var integrationControl: String? {
@@ -88,10 +97,9 @@ final class EmbeddedNetwork: ObservableObject {
             _ = try await readyAPI(timeout: min(45, timeLeft))
             try Task.checkCancellation()
             guard generation == revision else { throw CancellationError() }
-            UserDefaults.standard.set(stateName, forKey: "enrollmentState")
         } catch {
             if generation == revision {
-                await stop(waitForClose: false)
+                beginStop()
                 stateName = previousStateName
             }
             if error is CancellationError { throw error }
@@ -210,17 +218,19 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     private var gateway: Int32 = 0
+    private var webGeneration = 0
     private var gatewayToken: String?
     private var webRoute: URL?
 
     private static var codeCache: URL { URL.cachesDirectory.appendingPathComponent("WeQWebCode") }
+    private static var webOrigins: URL { URL.applicationSupportDirectory.appendingPathComponent("WeQWebOrigins") }
 
     func hasCachedWeb(token: String) -> Bool {
         WeQHasCachedWebRelease(Self.codeCache.path, token) != 0
     }
 
     private func localGateway(token: String, localSecret: String) throws -> Int32 {
-        var storage = URL.applicationSupportDirectory.appendingPathComponent("WeQWebOrigins")
+        var storage = Self.webOrigins
         try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
@@ -257,6 +267,7 @@ final class EmbeddedNetwork: ObservableObject {
 
     func webSession(token: String, endpoint: URL? = nil, fingerprint: String? = nil, release: String = "", accountEntry: Bool = false, themeAccent: String = "") async throws -> RemoteWebSession? {
         let generation = revision
+        let currentWebGeneration = webGeneration
         let localSecret = try DeviceCredential().token
         let handle = try localGateway(token: token, localSecret: localSecret)
         var adopted = false
@@ -276,7 +287,7 @@ final class EmbeddedNetwork: ObservableObject {
             throw RemoteError.credential
         }
         await configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
-        guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+        guard generation == revision, currentWebGeneration == webGeneration, !Task.isCancelled else { throw CancellationError() }
         closeWeb()
         gateway = handle
         gatewayToken = token
@@ -292,15 +303,28 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     func closeWeb() {
+        webGeneration += 1
         if gateway != 0 { WeQCloseGateway(gateway) }
         gateway = 0
         gatewayToken = nil
         webRoute = nil
     }
 
-    func clearWebCache() {
-        closeWeb()
-        WeQClearGatewayCache(Self.codeCache.path)
+    func clearWebCache(for saved: SavedConnection) {
+        let token = saved.token
+        WeQClearComputerCache(Self.codeCache.path, token)
+        webDataStore.clearBusinessCache(token: token)
+        if let hash = try? DeviceCredential(token: token).hash,
+           let text = try? String(contentsOf: Self.webOrigins.appendingPathComponent(hash + ".port"), encoding: .utf8),
+           let origin = URL(string: "http://127.0.0.1:\(text)") {
+            _ = webDataStore.dataStore(endpoint: origin, token: token, fingerprint: nil)
+            webDataStore.clear()
+        }
+        for endpoint in saved.endpoints ?? [saved.endpoint] {
+            let pin = endpoint.scheme == "https" ? saved.routeFingerprint ?? saved.fingerprint : nil
+            _ = webDataStore.dataStore(endpoint: endpoint, token: token, fingerprint: pin)
+            webDataStore.clear()
+        }
     }
 
     static func configuration() -> URLSessionConfiguration {
@@ -315,6 +339,11 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     func stop(waitForClose: Bool = true) async {
+        beginStop()
+        if waitForClose { await closing?.value }
+    }
+
+    func beginStop() {
         revision += 1
         enrollmentKey = nil
         enabled = false
@@ -340,6 +369,5 @@ final class EmbeddedNetwork: ObservableObject {
                 }
             }
         }
-        if waitForClose { await closing?.value }
     }
 }

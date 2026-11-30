@@ -146,6 +146,33 @@ final class RemoteProtocolTests: XCTestCase {
         XCTAssertThrowsError(try SavedConnection(endpoint: tailnet, token: saved.token, fingerprint: nil, endpoints: [lan], routeFingerprint: pin).validate())
     }
 
+    func testComputerCatalogMigratesLegacyGrantAndIsolatesChanges() throws {
+        let endpoint = URL(string: "https://192.168.1.8:7691")!
+        let legacy = SavedConnection(endpoint: endpoint, token: String(repeating: "a", count: 64), fingerprint: String(repeating: "c", count: 64))
+        let firstState = "WeQRemoteNetwork-Enrolled-" + String(repeating: "e", count: 64)
+        let secondState = "WeQRemoteNetwork-Enrolled-" + String(repeating: "f", count: 64)
+        let other = SavedConnection(endpoint: endpoint, token: String(repeating: "b", count: 64), fingerprint: String(repeating: "d", count: 64),
+                                    enrollmentState: secondState, name: "另一台电脑")
+        var catalog = try SavedComputers.decode(JSONEncoder().encode(legacy), legacyEnrollmentState: firstState)
+        XCTAssertEqual(catalog.selected?.token, legacy.token)
+        XCTAssertEqual(catalog.selected?.enrollmentState, firstState)
+        catalog.save(other, select: true)
+        let link = try PairingInvitation("weq-remote://pair?v=3&endpoint=\(endpoint)&invitation=\(other.token)&fingerprint=\(legacy.fingerprint!)")
+        XCTAssertEqual(catalog.matching(link)?.token, legacy.token, "相同局域网地址不能覆盖不同授权")
+        let tailnet = try PairingInvitation("weq-remote://pair?v=1&endpoint=http://100.64.0.10:7691&invitation=\(other.token)")
+        XCTAssertNil(catalog.matching(tailnet))
+        let updated = try catalog.matching(link)!.updatingRoutes(from: link, selected: endpoint, enrollmentState: firstState)
+        catalog.save(updated, select: false)
+        catalog = try SavedComputers.decode(JSONEncoder().encode(catalog), legacyEnrollmentState: nil)
+        XCTAssertEqual(catalog.selected?.token, other.token)
+        XCTAssertEqual(catalog.selected?.enrollmentState, secondState)
+        XCTAssertEqual(catalog.selected?.label, "另一台电脑")
+        catalog.select(legacy.id)
+        catalog.removeSelected()
+        XCTAssertEqual(catalog.computers.map(\.token), [other.token])
+        XCTAssertEqual(catalog.selected?.token, other.token)
+    }
+
     func testRestoreProbeReusesAuthenticatedStatusOnlyForMultipleEntrances() {
         let lan = URL(string: "https://192.168.1.8:7691")!
         let tail = URL(string: "http://100.64.0.10:7691")!

@@ -64,6 +64,25 @@ func ClearWebCache() {
 	sharedWebAssets.identity = [32]byte{}
 }
 
+// ClearComputerCache removes one closed gateway's code and business data, retaining other grants.
+func ClearComputerCache(directory, token string) {
+	if !Credential(token) || directory == "" {
+		return
+	}
+	identity := sha256.Sum256([]byte("weq-web-assets-v2\n" + token))
+	sharedWebAssets.Lock()
+	defer sharedWebAssets.Unlock()
+	if cache := sharedWebAssets.cache; cache != nil && sharedWebAssets.identity == identity && cache.directory == webAssetDirectory(directory, identity) {
+		cache.disable()
+		sharedWebAssets.cache = nil
+		sharedWebAssets.identity = [32]byte{}
+	}
+	webAssetDiskWrites.Lock()
+	defer webAssetDiskWrites.Unlock()
+	clearWebAssetFiles(webAssetDirectory(directory, identity))
+	clearWebAssetFiles(releaseDirectoryAt(directory, token))
+}
+
 type webAssetTransport struct {
 	base      http.RoundTripper
 	cache     *webAssetCache

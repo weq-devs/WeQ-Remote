@@ -19,11 +19,6 @@ final class EmbeddedConnectionTests: XCTestCase {
         let network = EmbeddedNetwork(controlURL: configuration.control)
         await network.start()
         do {
-            for _ in 0..<40 {
-                await network.refresh()
-                if network.connected { break }
-                try await Task.sleep(for: .milliseconds(500))
-            }
             XCTAssertTrue(network.connected)
             let (data, _) = try await URLSession.shared.data(from: fixture.appendingPathComponent("test/invitation"))
             let invitation = try PairingInvitation(JSONDecoder().decode(Invitation.self, from: data).url)
@@ -51,12 +46,8 @@ final class EmbeddedConnectionTests: XCTestCase {
                 XCTFail("电脑撤销后仍然接受旧凭据")
             } catch RemoteError.unauthorized { }
             session.invalidateAndCancel()
-            await network.stop(disable: false)
-            for _ in 0..<40 {
-                await network.refresh()
-                if network.connected { break }
-                try await Task.sleep(for: .milliseconds(500))
-            }
+            await network.stop()
+            await network.start()
             XCTAssertTrue(network.connected, "关闭后的内嵌节点应能重新建立连接")
             await network.stop()
         } catch {

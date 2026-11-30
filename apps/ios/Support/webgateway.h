@@ -9,4 +9,4 @@ extern int WeQAttachGateway(int, int, const char *, const char *, const char *, 
 extern void WeQSetGatewayRelease(int, const char *);
 extern int WeQStoreGatewayImage(int, const char *, const char *, const unsigned char *, int);
 extern void WeQCloseGateway(int);
-extern void WeQClearGatewayCache(const char *);
+extern void WeQClearComputerCache(const char *, const char *);

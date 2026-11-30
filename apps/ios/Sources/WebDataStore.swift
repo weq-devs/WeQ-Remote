@@ -39,12 +39,14 @@ final class RemoteWebDataStore {
     }
 
     func clearBusinessCache(token: String?) {
-        business?.clear()
         if let token {
             let directory = RemoteBusinessCache.directory(token: token)
-            if business?.directory != directory { RemoteBusinessCache(directory: directory).clear() }
+            if business?.directory == directory { business?.clear(); business = nil }
+            else { RemoteBusinessCache(directory: directory).clear() }
+        } else {
+            business?.clear()
+            business = nil
         }
-        business = nil
     }
 }
 

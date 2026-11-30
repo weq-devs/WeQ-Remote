@@ -325,9 +325,7 @@ func WeQCloseGateway(id C.int) {
 	}
 }
 
-//export WeQClearGatewayCache
-func WeQClearGatewayCache(cache *C.char) {
-	if webgateway.SetWebCacheDirectory(C.GoString(cache)) == nil {
-		webgateway.ClearWebCache()
-	}
+//export WeQClearComputerCache
+func WeQClearComputerCache(cache, token *C.char) {
+	webgateway.ClearComputerCache(C.GoString(cache), C.GoString(token))
 }

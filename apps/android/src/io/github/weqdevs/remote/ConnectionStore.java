@@ -1,10 +1,16 @@
 package io.github.weqdevs.remote;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import java.security.KeyStore;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import org.json.JSONArray;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -22,28 +28,110 @@ final class ConnectionStore {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
         return generator.generateKey();
     }
-    static void save(Context context, String endpoint, String token, String fingerprint) throws Exception {
-        save(context, endpoint, token, fingerprint, null);
+    static JSONObject computer(String endpoint, String token, String fingerprint, String routes, boolean allowsEmbedded, String enrollment) throws Exception {
+        JSONObject data = new JSONObject().put("endpoint", endpoint).put("token", token).put("fingerprint", fingerprint)
+            .put("allowsEmbedded", allowsEmbedded).put("enrollment", validEnrollment(enrollment));
+        if (routes != null) data.put("endpoints", new JSONArray(routes));
+        return data;
     }
-    static void save(Context context, String endpoint, String token, String fingerprint, String routes) throws Exception {
-        save(context, endpoint, token, fingerprint, routes, null);
+
+    static String validEnrollment(String name) { return name != null && name.matches("enrolled-[a-f0-9]{64}") ? name : null; }
+    static String id(JSONObject computer) { return computer.optString("token"); }
+    static String label(JSONObject computer) {
+        String name = computer.optString("name");
+        return name.isEmpty() ? address(computer) : name;
     }
-    static void save(Context context, String endpoint, String token, String fingerprint, String routes, Boolean allowsEmbedded) throws Exception {
-        JSONObject data = new JSONObject().put("endpoint", endpoint).put("token", token).put("fingerprint", fingerprint);
-        if (routes != null) data.put("endpoints", new org.json.JSONArray(routes));
-        if (allowsEmbedded != null) data.put("allowsEmbedded", allowsEmbedded);
+    static String address(JSONObject computer) {
+        try { return new java.net.URI(computer.getString("endpoint")).getAuthority(); }
+        catch (Exception ignored) { return "电脑"; }
+    }
+
+    static final class Catalog {
+        final List<JSONObject> computers;
+        final String selected;
+
+        Catalog() { this(Collections.emptyList(), null); }
+        private Catalog(List<JSONObject> computers, String selected) {
+            this.computers = Collections.unmodifiableList(computers);
+            this.selected = selected;
+        }
+        JSONObject current() {
+            for (JSONObject computer : computers) if (id(computer).equals(selected)) return computer;
+            return null;
+        }
+        Catalog select(String id) throws Exception {
+            for (JSONObject computer : computers) if (id(computer).equals(id)) return new Catalog(computers, id);
+            throw new Exception("电脑已移除");
+        }
+        Catalog save(JSONObject computer, boolean select) {
+            ArrayList<JSONObject> updated = new ArrayList<>(computers);
+            String id = id(computer);
+            for (int i = 0; i < updated.size(); i++) {
+                if (id(updated.get(i)).equals(id)) {
+                    updated.set(i, computer);
+                    return new Catalog(updated, select ? id : selected);
+                }
+            }
+            updated.add(computer);
+            return new Catalog(updated, select || selected == null ? id : selected);
+        }
+        Catalog removeSelected() {
+            ArrayList<JSONObject> updated = new ArrayList<>(computers);
+            updated.removeIf(computer -> id(computer).equals(selected));
+            return new Catalog(updated, updated.isEmpty() ? null : id(updated.get(0)));
+        }
+        JSONObject matching(Invitation invitation) {
+            if (invitation.fingerprint == null) return null;
+            JSONObject match = null;
+            boolean ambiguous = false;
+            for (JSONObject computer : computers) {
+                String pin = computer.optString("fingerprint");
+                if (!invitation.fingerprint.equals(pin)) continue;
+                if (id(computer).equals(selected)) return computer;
+                if (match != null) ambiguous = true;
+                match = computer;
+            }
+            return ambiguous ? null : match;
+        }
+        static Catalog decode(JSONObject data, String legacyEnrollment) throws Exception {
+            if (!data.has("computers")) {
+                if (!id(data).matches("[a-f0-9]{64}")) throw new Exception("电脑凭据损坏");
+                return new Catalog().save(data.put("enrollment", validEnrollment(legacyEnrollment)), true);
+            }
+            JSONArray entries = data.getJSONArray("computers");
+            ArrayList<JSONObject> computers = new ArrayList<>();
+            java.util.HashSet<String> ids = new java.util.HashSet<>();
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject computer = entries.getJSONObject(i);
+                String id = id(computer);
+                if (!id.matches("[a-f0-9]{64}") || !ids.add(id)) throw new Exception("电脑凭据损坏");
+                computers.add(computer);
+            }
+            String selected = data.has("selected") ? data.getString("selected") : null;
+            if (computers.isEmpty() ? selected != null : !ids.contains(selected)) throw new Exception("电脑凭据损坏");
+            return new Catalog(computers, selected);
+        }
+    }
+
+    private static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences("connection", Context.MODE_PRIVATE);
+    }
+
+    static void save(Context context, Catalog catalog) throws Exception {
+        JSONObject data = new JSONObject().put("computers", new JSONArray(catalog.computers)).put("selected", catalog.selected);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, key());
-        String value = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(cipher.doFinal(data.toString().getBytes("UTF-8")), Base64.NO_WRAP);
-        if (!context.getSharedPreferences("connection", Context.MODE_PRIVATE).edit().putString("computer", value).commit()) throw new Exception("无法保存电脑凭据");
+        String value = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(cipher.doFinal(data.toString().getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
+        if (!preferences(context).edit().putString("computer", value).commit()) throw new Exception("无法保存电脑凭据");
     }
-    static JSONObject load(Context context) throws Exception {
-        String value = context.getSharedPreferences("connection", Context.MODE_PRIVATE).getString("computer", null);
-        if (value == null) return null;
+    static Catalog load(Context context, String legacyEnrollment) throws Exception {
+        String value = preferences(context).getString("computer", null);
+        if (value == null) return new Catalog();
         String[] parts = value.split(":", -1);
         if (parts.length != 2) throw new Exception("电脑凭据损坏");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
-        return new JSONObject(new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), "UTF-8"));
+        return Catalog.decode(new JSONObject(new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8)), legacyEnrollment);
     }
-    static void delete(Context context) { context.getSharedPreferences("connection", Context.MODE_PRIVATE).edit().remove("computer").commit(); }
+    static JSONObject load(Context context) throws Exception { return load(context, null).current(); }
+    static void delete(Context context) { preferences(context).edit().remove("computer").commit(); }
 }
