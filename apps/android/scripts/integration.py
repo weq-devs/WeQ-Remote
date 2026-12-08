@@ -28,7 +28,8 @@ try:
 except ValueError as error:
     parser.error(str(error))
 sdk = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Library/Android/sdk'))
-adb = [str(sdk / 'platform-tools/adb'), '-s', args.serial]
+local_adb = Path.home() / 'Library/Android/platform-tools/adb'
+adb = [str(local_adb if local_adb.is_file() else sdk / 'platform-tools/adb'), '-s', args.serial]
 
 
 def call(command, **kwargs):
