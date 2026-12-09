@@ -56,7 +56,7 @@ func TestCodeCacheSurvivesProcessMemoryAndRejectsPartialClose(t *testing.T) {
 	first, _ := open().RoundTrip(request)
 	_, _ = first.Body.Read(make([]byte, 3))
 	_ = first.Body.Close()
-	files, _ := filepath.Glob(filepath.Join(directory, "*.json"))
+	files, _ := filepath.Glob(filepath.Join(directory, "*.bin"))
 	if len(files) != 0 {
 		t.Fatal("closing a partial response persisted it")
 	}
@@ -74,7 +74,7 @@ func TestCodeCacheSurvivesProcessMemoryAndRejectsPartialClose(t *testing.T) {
 	if err != nil || string(body) != "synthetic-code" || calls != 2 {
 		t.Fatalf("disk cache missed: calls=%d, body=%q, err=%v", calls, body, err)
 	}
-	files, _ = filepath.Glob(filepath.Join(directory, "*.json"))
+	files, _ = filepath.Glob(filepath.Join(directory, "*.bin"))
 	if len(files) != 1 {
 		t.Fatal("missing atomic cache entry")
 	}

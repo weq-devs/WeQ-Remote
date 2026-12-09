@@ -25,6 +25,69 @@ class NativeWebSurfaceTests(unittest.TestCase):
         back = source.split('void onBackPressed()', 1)[1].split('private JSONObject', 1)[0]
         self.assertLess(back.index('exitFullscreen()'), back.index('evaluateJavascript'))
 
+    def test_android_allows_https_subresources_in_webview_interceptor(self):
+        source = (ANDROID / 'MainActivity.java').read_text()
+        intercept = source.split('shouldInterceptRequest(', 1)[1].split('});', 1)[0]
+        self.assertIn('!request.isForMainFrame()', intercept)
+        self.assertIn('"https".equalsIgnoreCase(target.getScheme())', intercept)
+
+    def test_menu_handoff_avoids_document_wide_attribute_observer_and_hit_test(self):
+        script = (ROOT / 'resources/web-menu-handoff.js').read_text()
+        self.assertNotIn('elementFromPoint', script)
+        subprocess.run(['node', '-e', r'''
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const script = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const observations = [];
+const observers = [];
+const frames = [];
+const states = [];
+const parent = { parentElement: null };
+let visible = false;
+let connected = true;
+const button = {
+  disabled: false,
+  parentElement: parent,
+  get isConnected() { return connected; },
+  closest: () => null,
+  checkVisibility: () => visible,
+  getBoundingClientRect: () => visible ? { width: 32, height: 32 } : { width: 0, height: 0 },
+};
+const root = { nodeName: 'HTML' };
+const context = {
+  window: {
+    weqRemoteShell: { openMenu() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  },
+  document: {
+    documentElement: root,
+    querySelectorAll: () => connected ? [button] : [],
+  },
+  MutationObserver: class {
+    constructor(cb) { this.cb = cb; observers.push(this); }
+    observe(target, opts) { observations.push({ target, opts }); }
+    disconnect() {}
+  },
+  requestAnimationFrame: fn => { frames.push(fn); return frames.length; },
+};
+vm.createContext(context);
+vm.runInContext(script, context)(v => states.push(v));
+assert.equal(observations[0].target, root);
+assert.equal(Boolean(observations[0].opts.attributes), false);
+frames.shift()();
+assert.deepEqual(states, []);
+assert.ok(observations.some(o => o.target === button && o.opts.attributes === true));
+visible = true;
+observers[1].cb();
+frames.shift()();
+assert.deepEqual(states, [true]);
+connected = false;
+observers[0].cb();
+frames.shift()();
+assert.deepEqual(states, [true, false]);
+'''], input=json.dumps(script), text=True, check=True)
+
     def test_ios_media_bridge_preserves_options_and_forces_command_type(self):
         source = (ROOT / 'apps/ios/Sources/RemoteNativeMedia.swift').read_text()
         script = re.search(r'static let script = """\n(.*?)\n    """', source, re.S)

@@ -10,7 +10,7 @@ import (
 
 const imagePath = "/_weq-remote-local/image/"
 const MaxImageBytes = 2 << 20
-const maxLocalImages = 4
+const maxLocalImages = 16
 const localImageLifetime = 5 * time.Second
 
 type localImage struct {

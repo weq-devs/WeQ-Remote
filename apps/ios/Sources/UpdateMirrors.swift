@@ -81,17 +81,10 @@ enum UpdateMirrors {
         var request = URLRequest(url: url)
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         if range { request.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range") }
-        let (bytes, response) = try await session.bytes(for: request)
-        defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206,
-              response.url?.scheme == "https" else { throw RemoteError.response }
-        var data = Data()
-        for try await byte in bytes {
-            data.append(byte)
-            if data.count >= limit {
-                if range { break }
-                throw RemoteError.response
-            }
+        let (data, _) = try await BoundedHTTPTransfer.read(session: session, request: request, limit: limit, range: range) { response in
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206,
+                  response.url?.scheme == "https" else { return false }
+            return true
         }
         return data
     }

@@ -27,8 +27,14 @@ final class WebFeatures extends WebChromeClient {
     private final WebView view;
     private final String origin;
     private final ExecutorService downloads = Executors.newSingleThreadExecutor();
-    private final ExecutorService images = new java.util.concurrent.ThreadPoolExecutor(
-        0, 4, 20, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>());
+    private final ExecutorService images = createImageExecutor();
+
+    private static ExecutorService createImageExecutor() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+            4, 4, 20, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>(32));
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     private ValueCallback<Uri[]> chooser;
     private PermissionRequest permission;
     private String downloadURL, downloadCookie;

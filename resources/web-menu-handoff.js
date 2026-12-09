@@ -6,21 +6,37 @@
     var ready = false;
     var selector = 'button.weq-remote-shell-menu';
     var observer = new MutationObserver(schedule);
+    var attrObserver = new MutationObserver(schedule);
+    var attrTarget = null;
     function publish(value) {
         if (value === ready) return;
         ready = value;
         report(value);
     }
+    function clearAttrObserver() {
+        attrObserver.disconnect();
+        attrTarget = null;
+    }
+    function watchAttributes(button) {
+        if (attrTarget === button) return;
+        attrObserver.disconnect();
+        attrTarget = button;
+        for (var node = button; node; node = node.parentElement) {
+            attrObserver.observe(node, {
+                attributes: true,
+                attributeFilter: ['class', 'style', 'disabled', 'hidden', 'inert', 'aria-hidden', 'data-weq-layout'],
+            });
+        }
+    }
     function watchUntilReady() {
-        observer.observe(document.documentElement, {
-            subtree: true, childList: true, attributes: true,
-            attributeFilter: ['class', 'style', 'disabled', 'hidden', 'inert', 'aria-hidden', 'data-weq-layout'],
-        });
+        clearAttrObserver();
+        observer.observe(document.documentElement, { subtree: true, childList: true });
         window.addEventListener('resize', schedule);
         window.addEventListener('load', schedule);
     }
     function follow(button) {
         active = button;
+        clearAttrObserver();
         observer.disconnect();
         window.removeEventListener('resize', schedule);
         window.removeEventListener('load', schedule);
@@ -28,19 +44,32 @@
         for (var parent = button.parentElement; parent; parent = parent.parentElement)
             observer.observe(parent, {childList: true});
     }
+    function isVisible(button) {
+        if (typeof button.checkVisibility === 'function') {
+            return button.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        }
+        var style = getComputedStyle(button);
+        return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    }
     function check() {
         frame = 0;
         var buttons = document.querySelectorAll(selector);
+        if (!buttons.length) clearAttrObserver();
         for (var button of buttons) {
             if (typeof window.weqRemoteShell?.openMenu !== 'function') break;
-            if (button.disabled || button.closest('[inert], [aria-hidden="true"]')) continue;
+            if (button.disabled || button.closest('[inert], [aria-hidden="true"]')) {
+                watchAttributes(button);
+                continue;
+            }
+            if (!isVisible(button)) {
+                watchAttributes(button);
+                continue;
+            }
             var rect = button.getBoundingClientRect();
-            if (!rect.width || !rect.height) continue;
-            var hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-            if (!button.contains(hit)) continue;
-            var ancestor = button;
-            while (ancestor && getComputedStyle(ancestor).opacity !== '0') ancestor = ancestor.parentElement;
-            if (ancestor) continue;
+            if (rect.width < 1 || rect.height < 1) {
+                watchAttributes(button);
+                continue;
+            }
             follow(button);
             publish(true);
             return;

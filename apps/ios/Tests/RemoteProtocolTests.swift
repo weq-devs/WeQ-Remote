@@ -173,6 +173,47 @@ final class RemoteProtocolTests: XCTestCase {
         XCTAssertEqual(catalog.selected?.token, other.token)
     }
 
+    func testComputerCatalogToleratesSingleCorruptEntryWithoutLockingOutValidComputers() throws {
+        let validToken = String(repeating: "a", count: 64)
+        let pin = String(repeating: "f", count: 64)
+        let raw = Data("""
+        {
+          "computers": [
+            {"endpoint": "https://192.168.1.8:7691", "token": "\(validToken)", "fingerprint": "\(pin)"},
+            {"endpoint": "https://8.8.8.8:7691", "token": "bad-token", "fingerprint": "bad"}
+          ],
+          "selectedID": "bad-token"
+        }
+        """.utf8)
+        let catalog = try SavedComputers.decode(raw, legacyEnrollmentState: nil)
+        XCTAssertEqual(catalog.computers.map(\.token), [validToken])
+        XCTAssertEqual(catalog.selected?.token, validToken)
+    }
+
+    func testEnrollmentInvitationToleratesModerateClockSkew() throws {
+        let key = "tskey-auth-" + String(repeating: "k", count: 40)
+        let now = Int(Date().timeIntervalSince1970 * 1000)
+        for offset in [-120_000, 300_000] {
+            let bootstrap = link().replacingOccurrences(of: "v=1", with: "v=2") + "&authKey=\(key)&expiresAt=\(now + offset)"
+            XCTAssertEqual(try PairingInvitation(bootstrap).authKey, key)
+        }
+    }
+
+    func testBoundedTransferReadsChunksAndStopsAtRangeLimit() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BoundedPayloadURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        BoundedPayloadURLProtocol.payload = Data(repeating: 0x41, count: 4096)
+        let request = URLRequest(url: URL(string: "https://example.invalid/sample")!)
+        let (partial, _) = try await BoundedHTTPTransfer.read(session: session, request: request, limit: 1024, range: true)
+        XCTAssertEqual(partial.count, 1024)
+        do {
+            _ = try await BoundedHTTPTransfer.read(session: session, request: request, limit: 1024, range: false)
+            XCTFail("oversize payload should fail")
+        } catch RemoteError.response {}
+    }
+
     func testRestoreProbeReusesAuthenticatedStatusOnlyForMultipleEntrances() {
         let lan = URL(string: "https://192.168.1.8:7691")!
         let tail = URL(string: "http://100.64.0.10:7691")!
@@ -453,4 +494,20 @@ private extension Data {
     func replacingOccurrences(of old: String, with new: String) -> Data {
         Data(String(decoding: self, as: UTF8.self).replacingOccurrences(of: old, with: new).utf8)
     }
+}
+
+private final class BoundedPayloadURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var payload = Data()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        for start in stride(from: 0, to: Self.payload.count, by: 512) {
+            let end = min(start + 512, Self.payload.count)
+            client?.urlProtocol(self, didLoad: Self.payload.subdata(in: start..<end))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

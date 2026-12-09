@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct BusinessCacheRecord: Sendable {
@@ -72,21 +73,27 @@ final class BusinessCacheRecords {
     }
 
     private func isDirectory(_ url: URL) -> Bool {
-        let values = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return values?[.type] as? FileAttributeType == .typeDirectory
+        var info = Darwin.stat()
+        return stat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
     }
 
     private func stamp(_ file: URL) -> Stamp? {
-        guard let values = try? FileManager.default.attributesOfItem(atPath: file.path),
-              let size = values[.size] as? Int, let date = values[.modificationDate] as? Date,
-              values[.type] as? FileAttributeType == .typeRegular else { return nil }
-        return Stamp(bytes: size, modified: date, inode: (values[.systemFileNumber] as? NSNumber)?.uint64Value)
+        var info = Darwin.stat()
+        guard stat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let seconds = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        return Stamp(bytes: Int(info.st_size), modified: Date(timeIntervalSince1970: seconds), inode: info.st_ino)
+    }
+
+    private func regularFileBytes(_ file: URL) -> Int? {
+        var info = Darwin.stat()
+        guard stat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Int(info.st_size)
     }
 
     private func readManifest(_ name: String) -> Entry? {
         let root = folder(name)
         let file = root.appendingPathComponent(Self.manifestName)
-        guard isDirectory(root), let info = stamp(file), info.bytes <= maxBytes else {
+        guard let info = stamp(file), info.bytes <= maxBytes else {
             entries[name] = nil
             return nil
         }
@@ -111,14 +118,28 @@ final class BusinessCacheRecords {
 
     func get(_ name: String, newerThan: Double) -> BusinessCacheRecordRead? {
         guard let manifest = readManifest(name)?.manifest, manifest.savedAt > newerThan else { return nil }
+        return readRows(name, manifest: manifest)
+    }
+
+    func snapshotMeta(_ name: String) -> (savedAt: Double, read: (Double) -> BusinessCacheRecordRead?)? {
+        guard let manifest = readManifest(name)?.manifest else { return nil }
+        return (manifest.savedAt, { [self] newerThan in
+            guard manifest.savedAt > newerThan else { return nil }
+            return self.readRows(name, manifest: manifest)
+        })
+    }
+
+    private func readRows(_ name: String, manifest: Manifest) -> BusinessCacheRecordRead? {
         let root = folder(name)
         var result: [BusinessCacheRecord] = []
+        result.reserveCapacity(manifest.rows.count)
         for row in manifest.rows {
             let file = root.appendingPathComponent(row.file)
-            guard stamp(file)?.bytes == row.bytes, let data = try? Data(contentsOf: file),
-                  data.count == row.bytes, let payload = String(data: data, encoding: .utf8) else { return nil }
+            guard let data = try? Data(contentsOf: file),
+                  data.count == row.bytes, let payload = String(data: data, encoding: .utf8) else { continue }
             result.append(BusinessCacheRecord(key: row.key, payload: payload))
         }
+        if !manifest.rows.isEmpty && result.isEmpty { return nil }
         return .records(savedAt: manifest.savedAt, result)
     }
 
@@ -146,7 +167,7 @@ final class BusinessCacheRecords {
             if let payload = pending[key] {
                 row = Row(key: key, file: UUID().uuidString, bytes: payload.utf8.count)
                 changed.append((row, payload))
-            } else if let saved = old[key], stamp(root.appendingPathComponent(saved.file))?.bytes == saved.bytes {
+            } else if let saved = old[key], regularFileBytes(root.appendingPathComponent(saved.file)) == saved.bytes {
                 row = saved
             } else {
                 return .needsFull
@@ -175,7 +196,12 @@ final class BusinessCacheRecords {
             for file in written { try? FileManager.default.removeItem(at: file) }
             return .unavailable
         }
-        removeOrphans(root, retaining: Set(rows.map(\.file)))
+        if let previous {
+            let retained = Set(rows.map(\.file))
+            for oldRow in previous.rows where !retained.contains(oldRow.file) {
+                try? FileManager.default.removeItem(at: root.appendingPathComponent(oldRow.file))
+            }
+        }
         return .stored
     }
 

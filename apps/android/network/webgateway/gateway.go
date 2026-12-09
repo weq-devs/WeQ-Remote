@@ -169,13 +169,17 @@ func (g *Gateway) runServer(listener net.Listener, server *http.Server) {
 	}
 }
 
-func (g *Gateway) probeListening() bool {
-	conn, err := net.DialTimeout("tcp4", g.addr, 150*time.Millisecond)
+func (g *Gateway) probeListening(timeout time.Duration) (ok bool, refused bool) {
+	conn, err := net.DialTimeout("tcp4", g.addr, timeout)
 	if err != nil {
-		return false
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return false, false
+		}
+		return false, true
 	}
 	_ = conn.Close()
-	return true
+	return true, false
 }
 
 // EnsureListening 核实本地监听套接字仍可接受连接，必要时驱逐已失效套接字并立即按原端口重绑。
@@ -185,9 +189,17 @@ func (g *Gateway) EnsureListening() bool {
 		g.mu.Unlock()
 		return false
 	}
+	serving := g.serving && g.listener != nil
 	g.mu.Unlock()
-	if g.probeListening() {
-		return true
+	if serving {
+		if ok, refused := g.probeListening(500 * time.Millisecond); ok {
+			return true
+		} else if !refused {
+			// 调度抖动导致的单次超时不立即拆掉现有套接字，复核确认后再重建。
+			if ok, _ := g.probeListening(500 * time.Millisecond); ok {
+				return true
+			}
+		}
 	}
 	g.mu.Lock()
 	if g.closed {
@@ -202,7 +214,7 @@ func (g *Gateway) EnsureListening() bool {
 	g.wakeListener()
 	deadline := time.Now().Add(800 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if g.probeListening() {
+		if ok, _ := g.probeListening(200 * time.Millisecond); ok {
 			return true
 		}
 		g.mu.Lock()
@@ -214,7 +226,8 @@ func (g *Gateway) EnsureListening() bool {
 		g.wakeListener()
 		time.Sleep(15 * time.Millisecond)
 	}
-	return g.probeListening()
+	ok, _ := g.probeListening(200 * time.Millisecond)
+	return ok
 }
 
 func Credential(value string) bool {

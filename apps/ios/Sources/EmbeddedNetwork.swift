@@ -84,7 +84,7 @@ final class EmbeddedNetwork: ObservableObject {
     // 新 Key 按身份存储，只有成功入网后才将它用于下次连接。
     func enroll(authKey: String, expiresAt: Double) async throws {
         guard Self.integrationControl == nil, PairingInvitation.validAuthKey(authKey),
-              expiresAt > Date().timeIntervalSince1970 * 1000 else { throw RemoteError.enrollment }
+              expiresAt > Date().timeIntervalSince1970 * 1000 - 600_000 else { throw RemoteError.enrollment }
         await stop()
         try Task.checkCancellation()
         let previousStateName = stateName
@@ -93,8 +93,8 @@ final class EmbeddedNetwork: ObservableObject {
         let generation = revision
         do {
             let timeLeft = expiresAt / 1000 - Date().timeIntervalSince1970
-            guard timeLeft > 0 else { throw RemoteError.enrollment }
-            _ = try await readyAPI(timeout: min(45, timeLeft))
+            let timeout = max(15, min(45, timeLeft))
+            _ = try await readyAPI(timeout: timeout)
             try Task.checkCancellation()
             guard generation == revision else { throw CancellationError() }
         } catch {
@@ -251,6 +251,7 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     private var webRouteRevision = 0
+    private var ensuringLocalServices: Task<Void, Never>?
 
     @discardableResult
     func ensureWebGateway() async -> Bool {
@@ -262,13 +263,20 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     func ensureLocalServices() async {
+        if let active = ensuringLocalServices {
+            await active.value
+            return
+        }
         let handle = gateway
         let nodeHandle = await node?.tailscale ?? 0
         guard handle != 0 || nodeHandle != 0 else { return }
-        await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             if nodeHandle != 0 { _ = WeQEnsureEmbeddedAPI(nodeHandle) }
             if handle != 0 { _ = WeQEnsureGateway(handle) }
-        }.value
+        }
+        ensuringLocalServices = task
+        await task.value
+        ensuringLocalServices = nil
     }
 
     func attachWeb(endpoint: URL, token: String, fingerprint: String?, release: String = "") async throws {
@@ -276,7 +284,6 @@ final class EmbeddedNetwork: ObservableObject {
         guard handle != 0, gatewayToken == token else { throw RemoteError.credential }
         guard webRoute != endpoint || webRouteRevision != revision else {
             WeQSetGatewayRelease(handle, release)
-            guard await ensureWebGateway() else { throw RemoteError.network }
             return
         }
         try await attachGateway(handle, endpoint: endpoint, fingerprint: fingerprint, release: release)

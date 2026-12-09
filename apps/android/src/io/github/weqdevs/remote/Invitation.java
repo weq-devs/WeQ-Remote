@@ -46,7 +46,8 @@ final class Invitation {
             String expiry = fields.get("expiresAt");
             if (authKey == null || !authKey.matches("tskey-auth-[A-Za-z0-9_-]{20,200}") || expiry == null || !expiry.matches("[0-9]{13}")) throw new IllegalArgumentException("入网邀请无效");
             expiresAt = Long.parseLong(expiry);
-            if (expiresAt <= System.currentTimeMillis() || expiresAt > System.currentTimeMillis() + 180000) throw new IllegalArgumentException("入网邀请已过期或手机时间不正确，请重新生成");
+            long now = System.currentTimeMillis();
+            if (expiresAt <= now - 600000L || expiresAt > now + 900000L) throw new IllegalArgumentException("入网邀请已过期或手机时间不正确，请重新生成");
         }
         for (String address : endpoints) validateEndpoint(address, multi ? address.startsWith("https:") : direct);
         if (multi && bootstrap && endpoints.stream().noneMatch(address -> address.startsWith("http:"))) throw new IllegalArgumentException("缺少内嵌网络地址");

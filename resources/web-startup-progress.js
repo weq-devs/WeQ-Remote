@@ -2,7 +2,7 @@
   if (window.__weqResourceProgress) return;
   window.__weqResourceProgress = true;
   var sizes = new Map(), finished = new Set(), observer, mutations, timer, stopped = false, last = '';
-  var seen = new Set(), sources = new Map(), downloads = new Map();
+  var seen = new Set(), sources = new Map(), downloads = new Map(), scannedInitial = false;
   var direct = !!(window.webkit && window.webkit.messageHandlers.weqResources);
   function codeURL(value) {
     try {
@@ -61,9 +61,16 @@
             var path = codeURL(asset.path);
             if (path && Number.isSafeInteger(asset.size) && asset.size > 0 && asset.size <= 536870912) sizes.set(path, asset.size);
           });
+        if (sizes.size && mutations) {
+          mutations.disconnect();
+          mutations = null;
+        }
       } catch (_) {}
     }
-    entries(performance.getEntriesByType('resource'));
+    if (!observer || !scannedInitial) {
+      scannedInitial = true;
+      entries(performance.getEntriesByType('resource'));
+    }
     var loads = window.weqRemoteResourceLoads;
     if (loads) Object.keys(loads).forEach(function (path) {
       if (loads[path] === true) finished.add(path);
@@ -98,7 +105,7 @@
     report();
     stopped = true;
     if (observer) observer.disconnect();
-    if (mutations) mutations.disconnect();
+    if (mutations) { mutations.disconnect(); mutations = null; }
     document.removeEventListener('readystatechange', schedule);
     window.removeEventListener('weq-remote-resource-load', schedule);
     window.removeEventListener('weq-remote-startup', stop);
@@ -110,7 +117,7 @@
   }
   // iOS 在文档开始注入，Android 在首帧提交时注入；两端均补读早到资源。
   mutations = new MutationObserver(schedule);
-  mutations.observe(document, { childList: true, subtree: true });
+  mutations.observe(document.head || document, { childList: true, subtree: !document.head });
   document.addEventListener('readystatechange', schedule);
   window.addEventListener('weq-remote-startup', stop);
   window.addEventListener('weq-remote-resource-load', schedule);

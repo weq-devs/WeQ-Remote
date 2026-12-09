@@ -39,7 +39,8 @@ type dataCache struct {
 	entries      map[string]dataCacheEntry
 	bytes, limit int64
 	generation   uint64
-	writes       chan struct{}
+	queryWrites  chan struct{}
+	mediaWrites  chan struct{}
 	staging      atomic.Int64
 }
 
@@ -55,7 +56,7 @@ func newDataCache(releaseDir string) *dataCache {
 	if storage != "" {
 		settings = filepath.Join(storage, "data-settings", filepath.Base(releaseDir))
 	}
-	return &dataCache{dir: dir, settings: settings, writes: make(chan struct{}, 4)}
+	return &dataCache{dir: dir, settings: settings, queryWrites: make(chan struct{}, 4), mediaWrites: make(chan struct{}, 4)}
 }
 
 func (c *dataCache) load() {
@@ -185,19 +186,23 @@ type cachedDataHeader struct {
 
 func (c *dataCache) open(key string, maxAge time.Duration) (*os.File, cachedDataHeader, int64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.load()
-	return c.openEntry(cacheFileName(key), maxAge)
+	file, header, size, touch, now := c.openEntry(cacheFileName(key), maxAge)
+	c.mu.Unlock()
+	if touch != "" {
+		_ = os.Chtimes(touch, now, now)
+	}
+	return file, header, size
 }
 
-func (c *dataCache) openEntry(name string, maxAge time.Duration) (*os.File, cachedDataHeader, int64) {
+func (c *dataCache) openEntry(name string, maxAge time.Duration) (*os.File, cachedDataHeader, int64, string, time.Time) {
 	entry, ok := c.entries[name]
 	if !ok {
-		return nil, cachedDataHeader{}, 0
+		return nil, cachedDataHeader{}, 0, "", time.Time{}
 	}
 	file, err := os.Open(filepath.Join(c.dir, name))
 	if err != nil {
-		return nil, cachedDataHeader{}, 0
+		return nil, cachedDataHeader{}, 0, "", time.Time{}
 	}
 	var prefix [512]byte
 	var header cachedDataHeader
@@ -205,19 +210,22 @@ func (c *dataCache) openEntry(name string, maxAge time.Duration) (*os.File, cach
 		json.Unmarshal(prefix[:], &header) != nil || entry.size <= int64(len(prefix)) ||
 		(maxAge > 0 && time.Since(header.StoredAt) > maxAge) {
 		file.Close()
-		return nil, cachedDataHeader{}, 0
+		return nil, cachedDataHeader{}, 0, "", time.Time{}
 	}
 	now := time.Now()
-	if now.Sub(entry.touched) >= 30*time.Second && os.Chtimes(file.Name(), now, now) == nil {
+	touch := ""
+	if now.Sub(entry.touched) >= 30*time.Second {
 		entry.touched = now
+		touch = file.Name()
 	}
 	entry.used = now
 	c.entries[name] = entry
-	return file, header, entry.size - int64(len(prefix))
+	return file, header, entry.size - int64(len(prefix)), touch, now
 }
 
 type dataCacheWrite struct {
 	cache      *dataCache
+	slots      chan struct{}
 	file       *os.File
 	name       string
 	generation uint64
@@ -225,12 +233,20 @@ type dataCacheWrite struct {
 }
 
 func (c *dataCache) begin(key string, header cachedDataHeader, size int64, generation string) *dataCacheWrite {
-	return c.beginEntry(cacheFileName(key), header, size, generation)
+	return c.beginEntryWithSlots(c.queryWrites, cacheFileName(key), header, size, generation)
+}
+
+func (c *dataCache) beginMedia(key string, header cachedDataHeader, size int64, generation string) *dataCacheWrite {
+	return c.beginEntryWithSlots(c.mediaWrites, cacheFileName(key), header, size, generation)
 }
 
 func (c *dataCache) beginEntry(name string, header cachedDataHeader, size int64, generation string) *dataCacheWrite {
+	return c.beginEntryWithSlots(c.queryWrites, name, header, size, generation)
+}
+
+func (c *dataCache) beginEntryWithSlots(slots chan struct{}, name string, header cachedDataHeader, size int64, generation string) *dataCacheWrite {
 	select {
-	case c.writes <- struct{}{}:
+	case slots <- struct{}{}:
 	default:
 		return nil
 	}
@@ -239,15 +255,15 @@ func (c *dataCache) beginEntry(name string, header cachedDataHeader, size int64,
 	c.load()
 	if (generation != "" && generation != strconv.FormatUint(c.generation, 10)) ||
 		size > c.limit-512 || os.MkdirAll(c.dir, 0700) != nil {
-		<-c.writes
+		<-slots
 		return nil
 	}
 	file, err := os.CreateTemp(c.dir, ".pending-")
 	if err != nil {
-		<-c.writes
+		<-slots
 		return nil
 	}
-	result := &dataCacheWrite{c, file, name, c.generation, 0, c.limit}
+	result := &dataCacheWrite{c, slots, file, name, c.generation, 0, c.limit}
 	header.StoredAt = time.Now()
 	encoded, _ := json.Marshal(header)
 	if len(encoded) > 512 {
@@ -286,7 +302,7 @@ func (w *dataCacheWrite) finish(complete bool) bool {
 	defer func() {
 		_ = os.Remove(w.file.Name())
 		c.staging.Add(-w.size)
-		<-c.writes
+		<-w.slots
 	}()
 	if w.file.Close() != nil || !complete || w.size <= 512 {
 		return false
@@ -468,8 +484,11 @@ func (c *dataCache) serveQueries(w http.ResponseWriter, r *http.Request, group s
 				return
 			}
 			c.mu.Lock()
-			file, _, size := c.openEntry(name, 0)
+			file, _, size, touch, now := c.openEntry(name, 0)
 			c.mu.Unlock()
+			if touch != "" {
+				_ = os.Chtimes(touch, now, now)
+			}
 			if file == nil {
 				continue
 			}
@@ -639,7 +658,7 @@ func (c *dataCache) captureMedia(response *http.Response) {
 	if generation == "" {
 		return
 	}
-	if write := c.begin(key, header, response.ContentLength, generation); write != nil {
+	if write := c.beginMedia(key, header, response.ContentLength, generation); write != nil {
 		response.Body = &cacheMediaBody{ReadCloser: response.Body, write: write, expected: response.ContentLength}
 	}
 }

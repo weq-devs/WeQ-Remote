@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import WebKit
 
@@ -130,7 +131,7 @@ final class RemoteBusinessCache {
 
     func put(scope: String, kind: Kind = .business, payload: String, savedAt: Double) async {
         guard let (lane, name) = target(scope: scope, kind: kind), payload.utf8.count <= kind.maxPayload,
-              savedAt.isFinite, savedAt > 0, savedAt <= Date().timeIntervalSince1970 * 1000 + 60_000 else { return }
+              savedAt.isFinite, savedAt > 0, savedAt <= Date().timeIntervalSince1970 * 1000 + 3_600_000 else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             lane.queue.async {
                 lane.put(name, payload: payload, savedAt: savedAt)
@@ -150,7 +151,7 @@ final class RemoteBusinessCache {
     func putRecords(scope: String, kind: Kind, request: BusinessCacheRecordWrite) async -> BusinessCacheRecordResult {
         guard kind != .avatar, let (lane, name) = target(scope: scope, kind: kind),
               request.savedAt.isFinite, request.savedAt > 0,
-              request.savedAt <= Date().timeIntervalSince1970 * 1000 + 60_000 else { return .unavailable }
+              request.savedAt <= Date().timeIntervalSince1970 * 1000 + 3_600_000 else { return .unavailable }
         let result = await withCheckedContinuation { (continuation: CheckedContinuation<BusinessCacheRecordResult, Never>) in
             lane.queue.async { continuation.resume(returning: lane.putRecords(name, request: request)) }
         }
@@ -177,7 +178,7 @@ final class RemoteBusinessCache {
 private final class SnapshotLane: @unchecked Sendable {
     private static let queues: [RemoteBusinessCache.Kind: DispatchQueue] = Dictionary(
         uniqueKeysWithValues: RemoteBusinessCache.Kind.allCases.map { kind in
-            (kind, DispatchQueue(label: "io.github.weqdevs.remote.business-cache.\(kind.rawValue)", qos: .utility))
+            (kind, DispatchQueue(label: "io.github.weqdevs.remote.business-cache.\(kind.rawValue)", qos: .userInitiated))
         }
     )
 
@@ -214,10 +215,10 @@ private final class SnapshotLane: @unchecked Sendable {
     }
 
     private func stamp(_ file: URL) -> Stamp? {
-        guard let values = try? FileManager.default.attributesOfItem(atPath: file.path),
-              let size = values[.size] as? Int, let modified = values[.modificationDate] as? Date,
-              values[.type] as? FileAttributeType == .typeRegular else { return nil }
-        return Stamp(bytes: size, modified: modified, inode: (values[.systemFileNumber] as? NSNumber)?.uint64Value)
+        var info = Darwin.stat()
+        guard stat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let seconds = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        return Stamp(bytes: Int(info.st_size), modified: Date(timeIntervalSince1970: seconds), inode: info.st_ino)
     }
 
     private func set(_ name: String, _ entry: Entry?) {
@@ -260,10 +261,11 @@ private final class SnapshotLane: @unchecked Sendable {
 
     func getRecords(_ name: String, newerThan: Double) -> BusinessCacheRecordRead? {
         let old = legacySavedAt(name) ?? 0
-        let updated = records.savedAt(name) ?? 0
-        if updated >= old, let result = records.get(name, newerThan: newerThan) { return result }
+        let meta = records.snapshotMeta(name)
+        let updated = meta?.savedAt ?? 0
+        if updated >= old, let result = meta?.read(newerThan) { return result }
         if let payload = get(name, newerThan: newerThan) { return .legacy(payload) }
-        return updated < old ? records.get(name, newerThan: newerThan) : nil
+        return updated < old ? meta?.read(newerThan) : nil
     }
 
     func putRecords(_ name: String, request: BusinessCacheRecordWrite) -> BusinessCacheRecordResult {

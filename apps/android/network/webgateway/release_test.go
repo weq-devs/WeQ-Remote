@@ -637,3 +637,44 @@ func TestFirstOfflineReleaseWaitsForWorkspace(t *testing.T) {
 		t.Fatalf("opening workspace downloaded %d resources, want asset and theme", n)
 	}
 }
+
+func TestOfflineReleaseAllowsMissingOptionalThemeAndNestedFontAssets(t *testing.T) {
+	if err := SetWebCacheDirectory(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ClearWebCache()
+		sharedWebAssets.Lock()
+		sharedWebAssets.directory = ""
+		sharedWebAssets.Unlock()
+	})
+	const script = "/assets/main-H1234567.js"
+	const font = "/assets/fonts/inter-A1234567.woff2"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><head>%s<meta name="weq-offline-code" content='{"version":1,"resources":[{"path":"%s"},{"path":"%s"}]}'></head></html>`, offlineMarker, script, font)
+		case script:
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprintln(w, "/* main */")
+		case font:
+			w.Header().Set("Content-Type", "font/woff2")
+			_, _ = w.Write([]byte("wOF2"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	gateway, err := Open(strings.Repeat("a", 64), strings.Repeat("b", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	target, _ := url.Parse(upstream.URL)
+	gateway.Attach(target, &http.Transport{})
+	if !gateway.Reload() || !gateway.HasRelease() {
+		t.Fatal("release failed when optional /startup-theme.js was absent or nested woff2 asset was present")
+	}
+}

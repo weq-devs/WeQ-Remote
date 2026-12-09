@@ -92,6 +92,10 @@ final class WebDataStoreTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         let lost = try XCTUnwrap(files.first { (try? String(contentsOf: $0, encoding: .utf8)) == "old-two" })
         try FileManager.default.removeItem(at: lost)
+        guard case .records(_, let surviving) = await cache.getRecords(scope: scope, kind: .messages, newerThan: 0) else {
+            return XCTFail("Missing one record should preserve remaining cached records")
+        }
+        XCTAssertEqual(surviving.map(\.key), ["one"])
         let partial = await cache.putRecords(scope: scope, kind: .messages, request:
             request(22, "partial", base: "start", keys: ["one", "two"], updates: [("one", "new-one")]))
         XCTAssertEqual(partial, .needsFull)

@@ -199,13 +199,17 @@ func (api *embeddedAPI) runServer(listener net.Listener, server *http.Server) {
 	}
 }
 
-func (api *embeddedAPI) probeListening() bool {
-	conn, err := net.DialTimeout("tcp4", api.addr, 150*time.Millisecond)
+func (api *embeddedAPI) probeListening(timeout time.Duration) (ok bool, refused bool) {
+	conn, err := net.DialTimeout("tcp4", api.addr, timeout)
 	if err != nil {
-		return false
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return false, false
+		}
+		return false, true
 	}
 	_ = conn.Close()
-	return true
+	return true, false
 }
 
 func (api *embeddedAPI) ensureListening() bool {
@@ -214,9 +218,16 @@ func (api *embeddedAPI) ensureListening() bool {
 		api.mu.Unlock()
 		return false
 	}
+	serving := api.listener != nil
 	api.mu.Unlock()
-	if api.probeListening() {
-		return true
+	if serving {
+		if ok, refused := api.probeListening(500 * time.Millisecond); ok {
+			return true
+		} else if !refused {
+			if ok, _ := api.probeListening(500 * time.Millisecond); ok {
+				return true
+			}
+		}
 	}
 	api.mu.Lock()
 	if api.closed {
@@ -231,7 +242,7 @@ func (api *embeddedAPI) ensureListening() bool {
 	api.wakeListener()
 	deadline := time.Now().Add(800 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if api.probeListening() {
+		if ok, _ := api.probeListening(200 * time.Millisecond); ok {
 			return true
 		}
 		api.mu.Lock()
@@ -243,7 +254,8 @@ func (api *embeddedAPI) ensureListening() bool {
 		api.wakeListener()
 		time.Sleep(15 * time.Millisecond)
 	}
-	return api.probeListening()
+	ok, _ := api.probeListening(200 * time.Millisecond)
+	return ok
 }
 
 func (api *embeddedAPI) close() {

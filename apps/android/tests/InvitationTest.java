@@ -19,7 +19,9 @@ public final class InvitationTest {
         reject(bootstrap.replace(authKey, "tskey-api-invalid"));
         reject(bootstrap.replace("v=2", "v=1"));
         reject(bootstrap + "&authKey=" + authKey);
-        reject(bootstrap.replaceAll("expiresAt=[0-9]+", "expiresAt=" + (System.currentTimeMillis() - 1000)));
+        require(authKey.equals(Invitation.parse(bootstrap.replaceAll("expiresAt=[0-9]+", "expiresAt=" + (System.currentTimeMillis() - 120000))).authKey), "v2 tolerates slight slow desktop clock");
+        require(authKey.equals(Invitation.parse(bootstrap.replaceAll("expiresAt=[0-9]+", "expiresAt=" + (System.currentTimeMillis() + 300000))).authKey), "v2 tolerates slight fast desktop clock");
+        reject(bootstrap.replaceAll("expiresAt=[0-9]+", "expiresAt=" + (System.currentTimeMillis() - 900000)));
         reject(bootstrap.replaceAll("expiresAt=[0-9]+", "expiresAt=" + (System.currentTimeMillis() + 3600000)));
         reject(bootstrap.replace("&authKey=" + authKey, "&control=http%3A%2F%2Fevil.invalid"));
         reject(bootstrap.replace(authKey, authKey + "%0A"));

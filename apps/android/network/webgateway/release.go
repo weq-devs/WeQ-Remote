@@ -31,15 +31,17 @@ const offlineMarker = `<meta name="weq-remote-offline" content="1">`
 var startupManifest = regexp.MustCompile(`<meta name="weq-startup-resources" content=(?:"([^"]+)"|'([^']+)')`)
 var offlineManifest = regexp.MustCompile(`<meta name="weq-offline-bundle" content=(?:"([^"]+)"|'([^']+)')`)
 var completeManifest = regexp.MustCompile(`<meta name="weq-offline-code" content=(?:"([^"]+)"|'([^']+)')`)
-var assetPath = regexp.MustCompile(`^/assets/[a-zA-Z0-9_.-]+\.(?:js|css|png|svg)$`)
-var hashedReleaseImage = regexp.MustCompile(`^/assets/[a-zA-Z0-9_.-]+-[a-zA-Z0-9_-]{8,}\.(?:png|svg)$`)
+var assetPath = regexp.MustCompile(`^/assets/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.(?:js|mjs|css|png|svg|webp|woff2?|ico|json)$`)
+var hashedReleaseImage = regexp.MustCompile(`^/assets/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+-[a-zA-Z0-9_-]{8,}\.(?:png|svg|webp|woff2?|ico|json)$`)
+
+var errResourceNotFound = errors.New("resource not found")
 
 func hashedReleaseAsset(path string) bool {
 	return hashedWebCode.MatchString(path) || hashedReleaseImage.MatchString(path)
 }
 
 func releaseAsset(path string) bool {
-	return assetPath.MatchString(path) || path == "/startup-theme.js" ||
+	return (!strings.Contains(path, "..") && assetPath.MatchString(path)) || path == "/startup-theme.js" ||
 		path == "/bundledDevClient.mjs" || path == "/@rolldown/experimental-runtime.mjs"
 }
 
@@ -316,6 +318,9 @@ func (g *Gateway) refreshRelease(target *url.URL, transport *http.Transport, cod
 		if path == "/" && previous != "" && response.StatusCode == http.StatusNotModified {
 			return nil, "", nil
 		}
+		if response.StatusCode == http.StatusNotFound {
+			return nil, "", errResourceNotFound
+		}
 		if response.StatusCode != 200 {
 			return nil, "", errors.New("resource unavailable")
 		}
@@ -399,11 +404,13 @@ func (g *Gateway) refreshRelease(target *url.URL, transport *http.Transport, cod
 		return false
 	}
 
+	required := make(map[string]bool, len(manifest.Resources))
 	paths := map[string]bool{"/startup-theme.js": true}
 	for _, resource := range manifest.Resources {
 		if !releaseAsset(resource.Path) {
 			return false
 		}
+		required[resource.Path] = true
 		paths[resource.Path] = true
 	}
 	var mu sync.Mutex
@@ -435,10 +442,17 @@ func (g *Gateway) refreshRelease(target *url.URL, transport *http.Transport, cod
 				}
 				if size == 0 {
 					body, media, err := get(path, resourceLimit)
+					if errors.Is(err, errResourceNotFound) && !required[path] {
+						continue
+					}
 					valid := strings.HasSuffix(path, ".css") && strings.HasPrefix(media, "text/css") ||
 						scriptResource(path) && (strings.HasPrefix(media, "text/javascript") || strings.HasPrefix(media, "application/javascript")) ||
 						strings.HasSuffix(path, ".png") && strings.HasPrefix(media, "image/png") ||
-						strings.HasSuffix(path, ".svg") && strings.HasPrefix(media, "image/svg+xml")
+						strings.HasSuffix(path, ".svg") && strings.HasPrefix(media, "image/svg+xml") ||
+						strings.HasSuffix(path, ".webp") && strings.HasPrefix(media, "image/webp") ||
+						(strings.HasSuffix(path, ".woff") || strings.HasSuffix(path, ".woff2")) && (strings.HasPrefix(media, "font/") || strings.HasPrefix(media, "application/font-woff") || strings.HasPrefix(media, "application/octet-stream")) ||
+						strings.HasSuffix(path, ".ico") && strings.HasPrefix(media, "image/") ||
+						strings.HasSuffix(path, ".json") && strings.HasPrefix(media, "application/json")
 					if err != nil || !valid || os.WriteFile(destination, body, 0600) != nil {
 						cancel()
 						return

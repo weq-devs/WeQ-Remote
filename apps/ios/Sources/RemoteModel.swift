@@ -90,6 +90,7 @@ final class RemoteModel: ObservableObject {
     private var foregroundPending = false
     private var networkCostMonitorID: UUID?
     private var credentialsReadable = true
+    private var credentialsError: CredentialLoadError?
 
     func monitorConnectionHealth() async {
         let costID = UUID()
@@ -100,6 +101,7 @@ final class RemoteModel: ObservableObject {
             let cost = RemoteNetworkCost(available: path.status == .satisfied, constrained: path.isConstrained, metered: path.isExpensive)
             Task { @MainActor [weak self] in
                 guard let self, self.networkCostMonitorID == costID else { return }
+                guard self.network.networkCost != cost else { return }
                 self.network.networkCost = cost
                 self.webSession?.updateNetworkCost(cost)
             }
@@ -118,6 +120,7 @@ final class RemoteModel: ObservableObject {
         let id = UUID()
         healthEpoch += 1
         healthMonitorID = id
+        _ = ensureCredentialsLoaded()
         health.resume()
         scheduleConnectionWarning()
         if webReady { await network.ensureLocalServices() }
@@ -296,11 +299,36 @@ final class RemoteModel: ObservableObject {
     }
 
     private func persistComputers(_ updated: SavedComputers) throws {
-        guard credentialsReadable else { throw RemoteError.credential }
+        guard ensureCredentialsLoaded() else { throw RemoteError.credential }
         try updated.persist()
         savedComputers = updated
         rememberedComputer = updated.selected != nil
         updateCachedWebAvailability()
+    }
+
+    private func ensureCredentialsLoaded(allowResetOnCorruption: Bool = false) -> Bool {
+        if credentialsReadable { return true }
+        switch SavedComputers.loadStatus(legacyEnrollmentState: EmbeddedNetwork.legacyEnrollmentState) {
+        case .success(let catalog):
+            savedComputers = catalog
+            credentialsReadable = true
+            credentialsError = nil
+            rememberedComputer = selectedComputer != nil
+            network.useEnrollmentState(selectedComputer?.enrollmentState)
+            updateCachedWebAvailability()
+            return true
+        case .failure(let error):
+            credentialsError = error
+            if allowResetOnCorruption && error == .corrupted {
+                savedComputers = SavedComputers()
+                credentialsReadable = true
+                credentialsError = nil
+                rememberedComputer = false
+                updateCachedWebAvailability()
+                return true
+            }
+            return false
+        }
     }
 
     private func saveComputer(_ computer: SavedConnection, select: Bool = false) throws {
@@ -424,7 +452,7 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
-            guard credentialsReadable else { throw RemoteError.credential }
+            guard ensureCredentialsLoaded() else { throw RemoteError.credential }
             guard let saved = selectedComputer else {
                 rememberedComputer = false
                 return
@@ -632,8 +660,13 @@ final class RemoteModel: ObservableObject {
 
     init(network: EmbeddedNetwork) {
         self.network = network
-        do { savedComputers = try SavedComputers.load(legacyEnrollmentState: EmbeddedNetwork.legacyEnrollmentState) }
-        catch { credentialsReadable = false }
+        switch SavedComputers.loadStatus(legacyEnrollmentState: EmbeddedNetwork.legacyEnrollmentState) {
+        case .success(let catalog):
+            savedComputers = catalog
+        case .failure(let error):
+            credentialsReadable = false
+            credentialsError = error
+        }
         rememberedComputer = selectedComputer != nil
         network.useEnrollmentState(selectedComputer?.enrollmentState)
         reconnectPaused = !autoConnectOnLaunch
@@ -658,7 +691,7 @@ final class RemoteModel: ObservableObject {
 
     func pair(updating: Bool = false) async {
         guard !pairingInProgress else { return }
-        guard credentialsReadable else { showConnectionFailure(RemoteError.credential); return }
+        guard ensureCredentialsLoaded(allowResetOnCorruption: !updating) else { showConnectionFailure(RemoteError.credential); return }
         let text = invitationText
         let invitation: PairingInvitation
         do {
@@ -715,10 +748,13 @@ final class RemoteModel: ObservableObject {
             } catch { session.invalidateAndCancel(); throw error }
             guard generation == revision, !Task.isCancelled else { session.invalidateAndCancel(); return }
             guard claim.code.count == 6, claim.code.allSatisfy(\.isNumber),
-                  claim.expiresAt > requestedAt, claim.expiresAt <= requestedAt + 180_000 else {
+                  claim.expiresAt.isFinite, claim.expiresAt > 0 else {
                 session.invalidateAndCancel()
                 throw RemoteError.response
             }
+            // 双端时钟可能存在偏差；本地轮询时限按本机时钟钳制在合理区间，真实过期由电脑端裁定。
+            let localExpiry = min(max(claim.expiresAt, requestedAt + 30_000), requestedAt + 180_000)
+            let boundedClaim = PairClaim(id: claim.id, code: claim.code, expiresAt: localExpiry)
             api?.session.invalidateAndCancel()
             api = newAPI
             credential = token
@@ -728,12 +764,12 @@ final class RemoteModel: ObservableObject {
             allowsEmbedded = invitation.endpoints.contains(where: PairingInvitation.isTailnetEndpoint)
             computerAddress = newAPI.endpoint.host
             invitationText = ""
-            code = claim.code
+            code = boundedClaim.code
             connected = false
             latency = nil
             checkedAt = nil
             message = "等待电脑确认"
-            pendingClaim = claim
+            pendingClaim = boundedClaim
             startApprovalPolling()
         } catch is CancellationError {} catch {
             if generation == revision {
@@ -948,7 +984,7 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
-            if !testMode { await network.ensureLocalServices() }
+            if !testMode, recover || foregroundPending { await network.ensureLocalServices() }
             let selection: RemoteSelection = try await withRemoteTimeout(timeout, discard: { (selection: RemoteSelection) in
                 if selection.api.session !== api.session { selection.api.session.invalidateAndCancel() }
             }) { [self] in

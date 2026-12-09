@@ -102,13 +102,16 @@ final class ConnectionStore {
             ArrayList<JSONObject> computers = new ArrayList<>();
             java.util.HashSet<String> ids = new java.util.HashSet<>();
             for (int i = 0; i < entries.length(); i++) {
-                JSONObject computer = entries.getJSONObject(i);
+                JSONObject computer = entries.optJSONObject(i);
+                if (computer == null) continue;
                 String id = id(computer);
-                if (!id.matches("[a-f0-9]{64}") || !ids.add(id)) throw new Exception("电脑凭据损坏");
+                if (!id.matches("[a-f0-9]{64}") || !ids.add(id)) continue;
                 computers.add(computer);
             }
-            String selected = data.has("selected") ? data.getString("selected") : null;
-            if (computers.isEmpty() ? selected != null : !ids.contains(selected)) throw new Exception("电脑凭据损坏");
+            if (entries.length() > 0 && computers.isEmpty()) throw new Exception("电脑凭据损坏");
+            String selected = data.has("selected") && !data.isNull("selected") ? data.optString("selected", null) : null;
+            if (computers.isEmpty()) selected = null;
+            else if (selected == null || !ids.contains(selected)) selected = id(computers.get(0));
             return new Catalog(computers, selected);
         }
     }

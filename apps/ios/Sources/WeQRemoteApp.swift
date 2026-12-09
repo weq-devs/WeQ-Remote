@@ -33,6 +33,9 @@ struct WeQRemoteApp: App {
                         model.suspend()
                     } else if scenePhase == .active {
                         model.resumePairing()
+                        if model.webReady {
+                            do { try await Task.sleep(for: .seconds(model.connectionCheckInterval)) } catch { return }
+                        }
                         while !Task.isCancelled {
                             if !model.testMode && EmbeddedNetwork.integrationControl == nil && !ProcessInfo.processInfo.arguments.contains("--remote-web-smoke-test") { await model.reconnect() }
                             if model.error != nil && !model.rememberedComputer && model.webSession == nil { return }

@@ -2,6 +2,7 @@ package webgateway
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 )
 
 const webAssetDiskBudget = 48 << 20
+const webAssetDiskMagic = "WQA2"
+const webAssetHeaderLimit = 64 << 10
 
 // SetWebCacheDirectory 由 Android 私有 cacheDir 提供；目录内只存 immutable 代码，不保存 HTML 与接口。
 func SetWebCacheDirectory(directory string) error {
@@ -35,7 +38,7 @@ func webAssetDirectory(root string, identity [32]byte) string {
 
 func assetFile(directory, key string) string {
 	digest := sha256.Sum256([]byte(key))
-	return filepath.Join(directory, hex.EncodeToString(digest[:])+".json")
+	return filepath.Join(directory, hex.EncodeToString(digest[:])+".bin")
 }
 
 func clearWebAssetFiles(directory string) {
@@ -44,49 +47,58 @@ func clearWebAssetFiles(directory string) {
 	}
 }
 
-type diskWebAsset struct {
-	Header http.Header
-	Body   []byte
-	Digest string
-}
-
 func readWebAsset(directory, key string) (webAsset, bool) {
 	if directory == "" {
 		return webAsset{}, false
 	}
 	path := assetFile(directory, key)
 	info, err := os.Stat(path)
-	if err != nil || info.Size() > webAssetLimit*2 {
+	if err != nil || info.Size() <= 8 || info.Size() > int64(webAssetLimit+webAssetHeaderLimit+8) {
 		return webAsset{}, false
 	}
 	data, err := os.ReadFile(path)
-	var entry diskWebAsset
-	if err != nil || json.Unmarshal(data, &entry) != nil || len(entry.Body) > webAssetLimit || len(entry.Body) == 0 {
+	if err != nil || len(data) <= 8 || string(data[:4]) != webAssetDiskMagic {
 		return webAsset{}, false
 	}
-	digest := sha256.Sum256(entry.Body)
-	if hex.EncodeToString(digest[:]) != entry.Digest {
+	headerLen := int(binary.BigEndian.Uint32(data[4:8]))
+	if headerLen <= 0 || headerLen > webAssetHeaderLimit || 8+headerLen >= len(data) {
 		return webAsset{}, false
 	}
-	return webAsset{header: entry.Header, body: entry.Body}, true
+	var header http.Header
+	if json.Unmarshal(data[8:8+headerLen], &header) != nil {
+		return webAsset{}, false
+	}
+	body := data[8+headerLen:]
+	if len(body) == 0 || len(body) > webAssetLimit {
+		return webAsset{}, false
+	}
+	return webAsset{header: header, body: body}, true
 }
 
 func writeWebAsset(directory, key string, asset webAsset) bool {
 	if os.MkdirAll(directory, 0700) != nil {
 		return false
 	}
-	digest := sha256.Sum256(asset.body)
-	data, err := json.Marshal(diskWebAsset{Header: asset.header, Body: asset.body, Digest: hex.EncodeToString(digest[:])})
-	if err != nil {
+	headerData, err := json.Marshal(asset.header)
+	if err != nil || len(headerData) == 0 || len(headerData) > webAssetHeaderLimit || len(asset.body) == 0 || len(asset.body) > webAssetLimit {
 		return false
 	}
+	var prefix [8]byte
+	copy(prefix[:4], webAssetDiskMagic)
+	binary.BigEndian.PutUint32(prefix[4:8], uint32(len(headerData)))
 	file, err := os.CreateTemp(directory, ".writing-")
 	if err != nil {
 		return false
 	}
 	name := file.Name()
 	defer os.Remove(name)
-	if _, err = file.Write(data); err != nil {
+	if _, err = file.Write(prefix[:]); err == nil {
+		_, err = file.Write(headerData)
+	}
+	if err == nil {
+		_, err = file.Write(asset.body)
+	}
+	if err != nil {
 		_ = file.Close()
 		return false
 	}
@@ -102,7 +114,8 @@ func pruneWebAssetFiles(directory string) {
 	}
 	var size int64
 	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && filepath.Ext(path) == ".json" {
+		ext := filepath.Ext(path)
+		if err == nil && !info.IsDir() && (ext == ".bin" || ext == ".json") {
 			files = append(files, struct {
 				path string
 				info os.FileInfo

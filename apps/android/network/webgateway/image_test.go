@@ -70,17 +70,19 @@ func TestLocalImageRequiresCookieAndIsConsumedOnce(t *testing.T) {
 func TestUnreadLocalImagesExpireAndAreBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gateway := &Gateway{}
-		for _, digit := range []string{"1", "2", "3", "4"} {
-			if !gateway.StoreImage(strings.Repeat(digit, 32), "image/png", []byte{1}) {
-				t.Fatalf("image %s could not be stored", digit)
+		for i := 0; i < maxLocalImages; i++ {
+			id := strings.Repeat("0", 30) + string([]byte{'0' + byte(i/10), '0' + byte(i%10)})
+			if !gateway.StoreImage(id, "image/png", []byte{1}) {
+				t.Fatalf("image %d could not be stored", i)
 			}
 		}
-		id := strings.Repeat("5", 32)
+		id := strings.Repeat("f", 32)
 		if gateway.StoreImage(id, "image/png", []byte{1}) {
 			t.Fatal("accepts too many unread images")
 		}
 		writer := &blockingImageWriter{ResponseRecorder: httptest.NewRecorder(), resume: make(chan struct{})}
-		go gateway.serveImage(writer, httptest.NewRequest(http.MethodGet, "/", nil), strings.Repeat("4", 32))
+		last := strings.Repeat("0", 30) + string([]byte{'0' + byte((maxLocalImages-1)/10), '0' + byte((maxLocalImages-1)%10)})
+		go gateway.serveImage(writer, httptest.NewRequest(http.MethodGet, "/", nil), last)
 		synctest.Wait()
 		if gateway.StoreImage(id, "image/png", []byte{1}) {
 			t.Fatal("does not count the response still being delivered")
@@ -89,7 +91,7 @@ func TestUnreadLocalImagesExpireAndAreBounded(t *testing.T) {
 		time.Sleep(localImageLifetime)
 		synctest.Wait()
 		rec := httptest.NewRecorder()
-		gateway.serveImage(rec, httptest.NewRequest(http.MethodGet, "/", nil), strings.Repeat("1", 32))
+		gateway.serveImage(rec, httptest.NewRequest(http.MethodGet, "/", nil), strings.Repeat("0", 32))
 		if rec.Code != http.StatusNotFound {
 			t.Fatal("expired image can still be read")
 		}

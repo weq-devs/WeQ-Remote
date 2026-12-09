@@ -314,6 +314,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume(); visible = true;
         healthEpoch++;
+        ensureCredentialsLoaded(false);
         health.resume(SystemClock.elapsedRealtime());
         startPathMonitor();
         scheduleConnectionWarning();
@@ -869,11 +870,33 @@ public final class MainActivity extends Activity {
     }
 
     private void saveComputers(ConnectionStore.Catalog catalog) throws Exception {
-        if (!credentialsReadable) throw new Exception("无法读取已保存的电脑凭据。");
+        if (!ensureCredentialsLoaded(false)) throw new Exception("无法读取已保存的电脑凭据。");
         ConnectionStore.save(this, catalog);
         savedComputers = catalog;
         rememberedComputer = catalog.current() != null;
         updateCachedWebAvailability();
+    }
+
+    private boolean ensureCredentialsLoaded(boolean allowResetOnCorruption) {
+        if (credentialsReadable) return true;
+        try {
+            savedComputers = ConnectionStore.load(this, getPreferences(MODE_PRIVATE).getString("networkState", ""));
+            credentialsReadable = true;
+            rememberedComputer = savedComputers.current() != null;
+            useSavedNetwork();
+            updateCachedWebAvailability();
+            return true;
+        } catch (Exception ignored) {
+            if (allowResetOnCorruption) {
+                savedComputers = new ConnectionStore.Catalog();
+                credentialsReadable = true;
+                rememberedComputer = false;
+                useSavedNetwork();
+                updateCachedWebAvailability();
+                return true;
+            }
+            return false;
+        }
     }
 
     private void useSavedNetwork() {
@@ -1275,7 +1298,10 @@ public final class MainActivity extends Activity {
         long timeout = 45000;
         if (enrolling != null) {
             timeout = enrollmentDeadline - SystemClock.elapsedRealtime();
-            if (enrolling.authKey != null) timeout = Math.min(timeout, enrolling.expiresAt - System.currentTimeMillis());
+            if (enrolling.authKey != null) {
+                long remaining = Math.max(15000L, enrolling.expiresAt - System.currentTimeMillis());
+                timeout = Math.min(timeout, remaining);
+            }
         }
         StatusWait readiness = client.newStatusWait(Math.max(1, timeout));
         awaitingNetwork = readiness;
@@ -1374,7 +1400,7 @@ public final class MainActivity extends Activity {
     private void pair(boolean updating) {
         if (pairingInProgress) return;
         try {
-            if (!credentialsReadable) { showFailure(FailureKind.VERIFICATION, "无法读取已保存的电脑凭据。"); return; }
+            if (!ensureCredentialsLoaded(!updating)) { showFailure(FailureKind.VERIFICATION, "无法读取已保存的电脑凭据。"); return; }
             Invitation link = Invitation.parse(invitation.getText().toString());
             JSONObject match = updating ? savedComputers.current() : savedComputers.matching(link);
             if (match != null) {
@@ -1536,7 +1562,7 @@ public final class MainActivity extends Activity {
     private boolean restoreComputer() {
         if (reconnectPaused || addingComputer || busy || hasWebFailure() || testControl != null || invitation.length() > 0) return false;
         try {
-            if (!credentialsReadable) throw new Exception("无法读取已保存的电脑凭据。");
+            if (!ensureCredentialsLoaded(false)) throw new Exception("无法读取已保存的电脑凭据。");
             JSONObject saved = savedComputers.current();
             if (saved == null) {
                 showSetup(); render();
@@ -1589,10 +1615,11 @@ public final class MainActivity extends Activity {
                     long requestedAt = System.currentTimeMillis();
                     JSONObject response = response(client.request(address, "/v1/pair", "POST", "", body.toString()));
                     String id = response.getString("id"), code = response.getString("code"); long expiry = response.getLong("expiresAt");
-                    if (!id.matches("[a-f0-9-]{36}") || !code.matches("[0-9]{6}") || expiry <= requestedAt || expiry > requestedAt + 180000) throw new Exception("电脑返回了不兼容的数据");
+                    if (!id.matches("[a-f0-9-]{36}") || !code.matches("[0-9]{6}") || expiry <= 0) throw new Exception("电脑返回了不兼容的数据");
+                    final long localExpiry = Math.min(Math.max(expiry, requestedAt + 30000L), requestedAt + 180000L);
                     main.post(() -> {
                         if (revision != generation) return;
-                        claimID = id; expiresAt = expiry; busy = false; invitation.setText(""); invitation.clearFocus();
+                        claimID = id; expiresAt = localExpiry; busy = false; invitation.setText(""); invitation.clearFocus();
                         ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(invitation.getWindowToken(), 0);
                         codeView.setText(code); render(); pollApproval();
                     });
@@ -1795,8 +1822,9 @@ public final class MainActivity extends Activity {
                 settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
                 cookies.setAcceptThirdPartyCookies(webView, false);
                 webFeatures = new WebFeatures(this, webView, origin, webGateway);
+                final int originPort = Uri.parse(origin).getPort();
                 webView.setWebViewClient(new android.webkit.WebViewClient() {
-                    private boolean allowed(Uri url) { return "http".equals(url.getScheme()) && "127.0.0.1".equals(url.getHost()) && url.getPort() == Uri.parse(origin).getPort(); }
+                    private boolean allowed(Uri url) { return url != null && "http".equals(url.getScheme()) && "127.0.0.1".equals(url.getHost()) && url.getPort() == originPort; }
                     @Override public void onPageStarted(android.webkit.WebView view, String url, android.graphics.Bitmap icon) {
                         if (webView != page) return;
                         webStartupRevision++;
@@ -1841,7 +1869,8 @@ public final class MainActivity extends Activity {
                     }
                     @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view, android.webkit.WebResourceRequest request) { return request.isForMainFrame() ? webFeatures == null || webFeatures.navigate(request.getUrl()) : !allowed(request.getUrl()); }
                     @Override public android.webkit.WebResourceResponse shouldInterceptRequest(android.webkit.WebView view, android.webkit.WebResourceRequest request) {
-                        if (allowed(request.getUrl())) return null;
+                        Uri target = request.getUrl();
+                        if (allowed(target) || (!request.isForMainFrame() && target != null && "https".equalsIgnoreCase(target.getScheme()))) return null;
                         return new android.webkit.WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", java.util.Collections.emptyMap(), new java.io.ByteArrayInputStream(new byte[0]));
                     }
                 });

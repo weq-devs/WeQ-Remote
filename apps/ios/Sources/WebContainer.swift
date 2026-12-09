@@ -66,7 +66,7 @@ private final class RemoteBusinessCacheHandler: NSObject, WKScriptMessageHandler
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
-        guard active < 4, message.frameInfo.isMainFrame, let owner, message.webView === owner.view,
+        guard active < 12, message.frameInfo.isMainFrame, let owner, message.webView === owner.view,
               let url = message.frameInfo.request.url, RemoteWebPolicy.sameOrigin(url, endpoint: owner.endpoint),
               let body = message.body as? [String: Any] else {
             replyHandler(nil, "Cache unavailable"); return
@@ -146,6 +146,8 @@ private final class RemoteBusinessCacheHandler: NSObject, WKScriptMessageHandler
 private final class RemoteQqImageHandler: NSObject, WKScriptMessageHandlerWithReply {
     weak var owner: RemoteWebSession?
     private var active = 0
+    private var closed = false
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
     private let images = RemoteQqImageDownload()
     private let gateway: Int32
 
@@ -158,18 +160,45 @@ private final class RemoteQqImageHandler: NSObject, WKScriptMessageHandlerWithRe
         let raw = binary?["url"] ?? message.body as? String
         guard message.frameInfo.isMainFrame, let owner, message.webView === owner.view,
               let source = message.frameInfo.request.url, RemoteWebPolicy.sameOrigin(source, endpoint: owner.endpoint),
-              let raw, let url = RemoteWebPolicy.qqImage(raw), active < 4,
+              let raw, let url = RemoteWebPolicy.qqImage(raw), !closed, waiters.count < 32,
               binary == nil || (gateway != 0 && id?.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil) else {
             replyHandler(nil, "Image unavailable"); return
         }
-        active += 1
         Task {
-            defer { active -= 1 }
+            guard await acquireSlot() else {
+                replyHandler(nil, "Image unavailable")
+                return
+            }
+            defer { releaseSlot() }
             do {
                 replyHandler(try await Self.loadReply(images, url: url, id: id, gateway: gateway), nil)
             } catch {
                 replyHandler(nil, "Image unavailable")
             }
+        }
+    }
+
+    private func acquireSlot() async -> Bool {
+        if closed { return false }
+        if active < 4 {
+            active += 1
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            if closed {
+                continuation.resume(returning: false)
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+
+    private func releaseSlot() {
+        if !closed, !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume(returning: true)
+        } else {
+            active = max(0, active - 1)
         }
     }
 
@@ -186,7 +215,13 @@ private final class RemoteQqImageHandler: NSObject, WKScriptMessageHandlerWithRe
         return ["type": image.type, "base64": image.bytes.base64EncodedString()]
     }
 
-    func close() { images.close() }
+    func close() {
+        closed = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume(returning: false) }
+        images.close()
+    }
 }
 
 private final class RemoteStartupHandler: NSObject, WKScriptMessageHandler {

@@ -163,3 +163,29 @@ func TestGatewayDataCacheOfflineReplayAndIsolation(t *testing.T) {
 		t.Fatalf("settings did not survive reopen: %+v", status)
 	}
 }
+
+func TestDataCacheMediaWritesDoNotStarveQueryWrites(t *testing.T) {
+	root := t.TempDir()
+	cache := newDataCache(filepath.Join(root, "releases", "test"))
+	var inflight []*dataCacheWrite
+	for i := 0; i < 4; i++ {
+		w := cache.beginMedia(fmt.Sprintf("media:%d", i), cachedDataHeader{Type: "video/mp4"}, 1024, "0")
+		if w == nil {
+			t.Fatalf("media slot %d unavailable", i)
+		}
+		inflight = append(inflight, w)
+	}
+	defer func() {
+		for _, w := range inflight {
+			w.finish(false)
+		}
+	}()
+	query := cache.begin("query:directory", cachedDataHeader{Type: "application/json"}, 64, "0")
+	if query == nil {
+		t.Fatal("streaming media writes starved business query write")
+	}
+	_, _ = io.WriteString(query, `{"ok":true}`)
+	if !query.finish(true) {
+		t.Fatal("business query write failed to commit")
+	}
+}

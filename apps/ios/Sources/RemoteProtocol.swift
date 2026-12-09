@@ -59,11 +59,12 @@ struct PairingInvitation: Equatable {
                   pin.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil else { throw RemoteError.invitation }
             fingerprint = pin
             if hasKey {
+                let now = Date().timeIntervalSince1970 * 1000
                 guard candidates.contains(where: Self.isTailnetEndpoint),
                       let key = grouped["authKey"]?.first?.value, Self.validAuthKey(key),
                       let text = grouped["expiresAt"]?.first?.value, text.range(of: "^[0-9]{13}$", options: .regularExpression) != nil,
-                      let expiry = Double(text), expiry > Date().timeIntervalSince1970 * 1000,
-                      expiry <= (Date().timeIntervalSince1970 + 180) * 1000 else { throw RemoteError.invitation }
+                      let expiry = Double(text), expiry > now - 600_000,
+                      expiry <= now + 900_000 else { throw RemoteError.invitation }
                 authKey = key; expiresAt = expiry
             } else { authKey = nil; expiresAt = nil }
         } else if version == "3", Set(items.map(\.name)) == Set(["v", "endpoint", "invitation", "fingerprint"]),
@@ -77,8 +78,9 @@ struct PairingInvitation: Equatable {
                   let key = items.first(where: { $0.name == "authKey" })?.value, Self.validAuthKey(key),
                   let expiryText = items.first(where: { $0.name == "expiresAt" })?.value,
                   expiryText.range(of: "^[0-9]{13}$", options: .regularExpression) != nil,
-                  let expiry = Double(expiryText), expiry > Date().timeIntervalSince1970 * 1000,
-                  expiry <= (Date().timeIntervalSince1970 + 180) * 1000 {
+                  let expiry = Double(expiryText),
+                  expiry > Date().timeIntervalSince1970 * 1000 - 600_000,
+                  expiry <= Date().timeIntervalSince1970 * 1000 + 900_000 {
             authKey = key; expiresAt = expiry; fingerprint = nil
         } else { throw RemoteError.invitation }
     }
@@ -180,6 +182,23 @@ struct SavedConnection: Codable, Identifiable {
     }
 }
 
+enum CredentialLoadError: Error, Equatable {
+    case temporaryLock, corrupted
+}
+
+private struct LossySavedConnection: Decodable {
+    let value: SavedConnection?
+
+    init(from decoder: Decoder) {
+        value = try? SavedConnection(from: decoder)
+    }
+}
+
+private struct RawSavedComputers: Decodable {
+    let computers: [LossySavedConnection]
+    let selectedID: String?
+}
+
 struct SavedComputers: Codable {
     private(set) var computers: [SavedConnection] = []
     private(set) var selectedID: String?
@@ -210,10 +229,22 @@ struct SavedComputers: Codable {
 
     static func decode(_ data: Data, legacyEnrollmentState: String?) throws -> SavedComputers {
         let decoder = JSONDecoder()
-        if let catalog = try? decoder.decode(Self.self, from: data) {
-            guard Set(catalog.computers.map(\.id)).count == catalog.computers.count,
-                  catalog.selected != nil || (catalog.computers.isEmpty && catalog.selectedID == nil) else { throw RemoteError.credential }
-            for computer in catalog.computers { try computer.validate() }
+        if let raw = try? decoder.decode(RawSavedComputers.self, from: data) {
+            var seen = Set<String>()
+            var valid: [SavedConnection] = []
+            for item in raw.computers {
+                guard let computer = item.value, (try? computer.validate()) != nil,
+                      seen.insert(computer.id).inserted else { continue }
+                valid.append(computer)
+            }
+            if !raw.computers.isEmpty && valid.isEmpty { throw RemoteError.credential }
+            var catalog = Self()
+            for computer in valid { catalog.save(computer, select: false) }
+            if let selectedID = raw.selectedID, seen.contains(selectedID) {
+                catalog.select(selectedID)
+            } else {
+                catalog.selectedID = valid.first?.id
+            }
             return catalog
         }
         let legacy = try decoder.decode(SavedConnection.self, from: data)
@@ -229,12 +260,22 @@ struct SavedComputers: Codable {
     private static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "io.github.weqdevs.remote.connection", kSecAttrAccount as String: "computer"] }
     static func load(legacyEnrollmentState: String?) throws -> Self {
+        switch loadStatus(legacyEnrollmentState: legacyEnrollmentState) {
+        case .success(let catalog): return catalog
+        case .failure: throw RemoteError.credential
+        }
+    }
+    static func loadStatus(legacyEnrollmentState: String?) -> Result<Self, CredentialLoadError> {
         var query = query; query[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &value)
-        if status == errSecItemNotFound { return Self() }
-        guard status == errSecSuccess, let data = value as? Data else { throw RemoteError.credential }
-        return try decode(data, legacyEnrollmentState: legacyEnrollmentState)
+        if status == errSecItemNotFound { return .success(Self()) }
+        if status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecNotAvailable {
+            return .failure(.temporaryLock)
+        }
+        guard status == errSecSuccess, let data = value as? Data else { return .failure(.corrupted) }
+        do { return .success(try decode(data, legacyEnrollmentState: legacyEnrollmentState)) }
+        catch { return .failure(.corrupted) }
     }
     func persist() throws {
         for computer in computers { try computer.validate() }
@@ -550,6 +591,143 @@ struct RemoteDeviceInfo: Encodable {
     var header: String? { (try? JSONEncoder().encode(self))?.base64EncodedString() }
 }
 
+final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private let range: Bool
+    private let taskDelegate: URLSessionTaskDelegate?
+    private let validateResponse: (@Sendable (URLResponse) -> Bool)?
+    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+    private var response: URLResponse?
+    private var data = Data()
+
+    private init(limit: Int, range: Bool, taskDelegate: URLSessionTaskDelegate?,
+                 validateResponse: (@Sendable (URLResponse) -> Bool)?) {
+        self.limit = limit
+        self.range = range
+        self.taskDelegate = taskDelegate
+        self.validateResponse = validateResponse
+    }
+
+    static func read(session: URLSession, request: URLRequest, limit: Int, range: Bool = false,
+                     delegate: URLSessionTaskDelegate? = nil,
+                     validateResponse: (@Sendable (URLResponse) -> Bool)? = nil) async throws -> (Data, URLResponse) {
+        let transfer = BoundedHTTPTransfer(limit: limit, range: range, taskDelegate: delegate, validateResponse: validateResponse)
+        let task = session.dataTask(with: request)
+        task.delegate = transfer
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                transfer.start(task: task, continuation: continuation)
+            }
+        } onCancel: {
+            transfer.finish(.failure(CancellationError()), cancel: task)
+        }
+    }
+
+    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+        let cancelled = lock.withLock { () -> Bool in
+            if Task.isCancelled { return true }
+            self.continuation = continuation
+            return false
+        }
+        if cancelled {
+            continuation.resume(throwing: CancellationError())
+            task.cancel()
+        } else {
+            task.resume()
+        }
+    }
+
+    private func finish(_ result: Result<(Data, URLResponse), Error>, cancel task: URLSessionTask? = nil) {
+        let pending = lock.withLock { () -> CheckedContinuation<(Data, URLResponse), Error>? in
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        if let task { task.cancel() }
+        pending?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if let taskDelegate, let handler = taskDelegate.urlSession(_:task:didReceive:completionHandler:) {
+            handler(session, task, challenge, completionHandler)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        if let taskDelegate, let handler = taskDelegate.urlSession(_:task:willPerformHTTPRedirection:newRequest:completionHandler:) {
+            handler(session, task, response, request, completionHandler)
+        } else {
+            completionHandler(request)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let validateResponse, !validateResponse(response) {
+            finish(.failure(RemoteError.response))
+            completionHandler(.cancel)
+            return
+        }
+        if !range, response.expectedContentLength > Int64(limit) {
+            finish(.failure(RemoteError.response))
+            completionHandler(.cancel)
+            return
+        }
+        let active = lock.withLock { () -> Bool in
+            guard continuation != nil else { return false }
+            self.response = response
+            if response.expectedContentLength > 0 {
+                data.reserveCapacity(min(Int(response.expectedContentLength), limit))
+            }
+            return true
+        }
+        completionHandler(active ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        enum Action { case keep, done(Data, URLResponse), overflow }
+        let action = lock.withLock { () -> Action in
+            guard continuation != nil else { return .keep }
+            if range {
+                let remaining = limit - data.count
+                if remaining > 0 {
+                    data.append(chunk.count <= remaining ? chunk : chunk.prefix(remaining))
+                }
+                if data.count >= limit, let response {
+                    return .done(data, response)
+                }
+                return .keep
+            }
+            if data.count + chunk.count > limit {
+                return .overflow
+            }
+            data.append(chunk)
+            return .keep
+        }
+        switch action {
+        case .keep: break
+        case .done(let bytes, let response): finish(.success((bytes, response)), cancel: dataTask)
+        case .overflow: finish(.failure(RemoteError.response), cancel: dataTask)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let snapshot = lock.withLock { (data, response) }
+        if let error {
+            finish(.failure(error))
+        } else if let response = snapshot.1 {
+            finish(.success((snapshot.0, response)))
+        } else {
+            finish(.failure(RemoteError.response))
+        }
+    }
+}
+
 struct RemoteAPI {
     let endpoint: URL
     let session: URLSession
@@ -570,10 +748,10 @@ struct RemoteAPI {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let delegate = session.delegate as? URLSessionTaskDelegate
-        let bytes: URLSession.AsyncBytes
+        let data: Data
         let response: URLResponse
         do {
-            (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+            (data, response) = try await BoundedHTTPTransfer.read(session: session, request: request, limit: 65536, delegate: delegate)
         } catch {
             if !Task.isCancelled, (delegate as? NoRedirectDelegate)?.certificateRejected == true {
                 throw RemoteError.certificate
@@ -586,11 +764,6 @@ struct RemoteAPI {
         }
         if response.statusCode == 401 { throw RemoteError.unauthorized }
         guard (200..<300).contains(response.statusCode) else { throw RemoteError.http(response.statusCode) }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < 65536 else { throw RemoteError.response }
-            data.append(byte)
-        }
         return try JSONDecoder().decode(T.self, from: data)
     }
 }
