@@ -252,14 +252,35 @@ final class EmbeddedNetwork: ObservableObject {
 
     private var webRouteRevision = 0
 
+    @discardableResult
+    func ensureWebGateway() async -> Bool {
+        let handle = gateway
+        guard handle != 0 else { return true }
+        return await Task.detached(priority: .userInitiated) {
+            WeQEnsureGateway(handle) == 1
+        }.value
+    }
+
+    func ensureLocalServices() async {
+        let handle = gateway
+        let nodeHandle = await node?.tailscale ?? 0
+        guard handle != 0 || nodeHandle != 0 else { return }
+        await Task.detached(priority: .userInitiated) {
+            if nodeHandle != 0 { _ = WeQEnsureEmbeddedAPI(nodeHandle) }
+            if handle != 0 { _ = WeQEnsureGateway(handle) }
+        }.value
+    }
+
     func attachWeb(endpoint: URL, token: String, fingerprint: String?, release: String = "") async throws {
         let handle = gateway
         guard handle != 0, gatewayToken == token else { throw RemoteError.credential }
         guard webRoute != endpoint || webRouteRevision != revision else {
             WeQSetGatewayRelease(handle, release)
+            guard await ensureWebGateway() else { throw RemoteError.network }
             return
         }
         try await attachGateway(handle, endpoint: endpoint, fingerprint: fingerprint, release: release)
+        guard await ensureWebGateway() else { throw RemoteError.network }
         guard gateway == handle else { throw CancellationError() }
         webRoute = endpoint
         webRouteRevision = revision

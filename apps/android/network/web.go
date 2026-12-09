@@ -31,6 +31,9 @@ func NewWebGateway(token, secret string) (*WebGateway, error) {
 func (g *WebGateway) Origin() string   { return g.gateway.Origin() }
 func (g *WebGateway) HasRelease() bool { return g.gateway.HasRelease() }
 func (g *WebGateway) Close()           { g.gateway.Close() }
+func (g *WebGateway) EnsureListening() bool {
+	return g != nil && g.gateway != nil && g.gateway.EnsureListening()
+}
 
 func (g *WebGateway) StoreImage(id, media string, body []byte) bool {
 	return g.gateway.StoreImage(id, media, body)

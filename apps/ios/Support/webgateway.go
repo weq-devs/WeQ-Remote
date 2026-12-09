@@ -35,9 +35,17 @@ var weqGateways struct {
 }
 
 type embeddedAPI struct {
+	mu        sync.Mutex
+	addr      string
 	origin    string
+	secret    string
+	closed    bool
+	listener  net.Listener
 	server    *http.Server
+	wake      chan struct{}
+	serveDone chan struct{}
 	transport *http.Transport
+	handler   http.Handler
 }
 
 var embeddedAPIs = struct {
@@ -78,38 +86,181 @@ func WeQEmbeddedAPI(node C.int) *C.char {
 		return nil
 	}
 	secret := "/" + rand.Text()
+	addr := listener.Addr().String()
 	api := &embeddedAPI{
-		origin: "http://" + listener.Addr().String() + secret,
+		addr:      addr,
+		origin:    "http://" + addr + secret,
+		secret:    secret,
+		listener:  listener,
+		wake:      make(chan struct{}, 1),
+		serveDone: make(chan struct{}),
 		transport: &http.Transport{DialContext: server.s.Dial, MaxIdleConns: 32, MaxIdleConnsPerHost: 8,
 			IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 12 * time.Second},
 	}
-	api.server = &http.Server{ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			path, authorized := strings.CutPrefix(r.URL.Path, secret+"/")
-			if !authorized || r.Host != listener.Addr().String() || r.URL.RawQuery != "" {
-				http.NotFound(w, r)
-				return
-			}
-			if path == "status" && r.Method == http.MethodGet {
-				writeEmbeddedStatus(w, r, server)
-				return
-			}
-			path = "/" + path
-			if !(r.Method == http.MethodGet && (path == "/v1/hello" || path == "/v1/status" || pairStatusPath.MatchString(path)) ||
-				r.Method == http.MethodPost && path == "/v1/pair") {
-				http.NotFound(w, r)
-				return
-			}
-			target := embeddedTarget(r.Header.Get("X-WeQ-Tailnet-Endpoint"))
-			if target == nil {
-				http.Error(w, "invalid target", http.StatusBadRequest)
-				return
-			}
-			api.request(w, r, target.JoinPath(path))
-		})}
+	api.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, authorized := strings.CutPrefix(r.URL.Path, secret+"/")
+		if !authorized || r.Host != addr || r.URL.RawQuery != "" {
+			http.NotFound(w, r)
+			return
+		}
+		if path == "status" && r.Method == http.MethodGet {
+			writeEmbeddedStatus(w, r, server)
+			return
+		}
+		path = "/" + path
+		if !(r.Method == http.MethodGet && (path == "/v1/hello" || path == "/v1/status" || pairStatusPath.MatchString(path)) ||
+			r.Method == http.MethodPost && path == "/v1/pair") {
+			http.NotFound(w, r)
+			return
+		}
+		target := embeddedTarget(r.Header.Get("X-WeQ-Tailnet-Endpoint"))
+		if target == nil {
+			http.Error(w, "invalid target", http.StatusBadRequest)
+			return
+		}
+		api.request(w, r, target.JoinPath(path))
+	})
+	api.server = api.newServer()
 	embeddedAPIs.nodes[node] = api
-	go api.server.Serve(listener)
+	go api.runServer(listener, api.server)
 	return C.CString(api.origin)
+}
+
+func (api *embeddedAPI) newServer() *http.Server {
+	return &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8192,
+		Handler:           api.handler,
+	}
+}
+
+func (api *embeddedAPI) wakeListener() {
+	select {
+	case api.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (api *embeddedAPI) runServer(listener net.Listener, server *http.Server) {
+	defer close(api.serveDone)
+	backoff := 20 * time.Millisecond
+	for {
+		if listener == nil {
+			reopened, err := net.Listen("tcp4", api.addr)
+			if err != nil {
+				api.mu.Lock()
+				closed := api.closed
+				api.mu.Unlock()
+				if closed {
+					return
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-api.wake:
+					timer.Stop()
+					backoff = 20 * time.Millisecond
+				case <-timer.C:
+					if backoff < time.Second {
+						backoff *= 2
+					}
+				}
+				continue
+			}
+			api.mu.Lock()
+			if api.closed {
+				api.mu.Unlock()
+				_ = reopened.Close()
+				return
+			}
+			server = api.newServer()
+			api.listener = reopened
+			api.server = server
+			api.mu.Unlock()
+			listener = reopened
+			backoff = 20 * time.Millisecond
+		}
+		_ = server.Serve(listener)
+		_ = listener.Close()
+		api.mu.Lock()
+		if api.listener == listener {
+			api.listener = nil
+		}
+		if api.server == server {
+			api.server = nil
+		}
+		closed := api.closed
+		api.mu.Unlock()
+		listener = nil
+		server = nil
+		if closed {
+			return
+		}
+	}
+}
+
+func (api *embeddedAPI) probeListening() bool {
+	conn, err := net.DialTimeout("tcp4", api.addr, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func (api *embeddedAPI) ensureListening() bool {
+	api.mu.Lock()
+	if api.closed {
+		api.mu.Unlock()
+		return false
+	}
+	api.mu.Unlock()
+	if api.probeListening() {
+		return true
+	}
+	api.mu.Lock()
+	if api.closed {
+		api.mu.Unlock()
+		return false
+	}
+	staleListener := api.listener
+	api.mu.Unlock()
+	if staleListener != nil {
+		_ = staleListener.Close()
+	}
+	api.wakeListener()
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if api.probeListening() {
+			return true
+		}
+		api.mu.Lock()
+		closed := api.closed
+		api.mu.Unlock()
+		if closed {
+			return false
+		}
+		api.wakeListener()
+		time.Sleep(15 * time.Millisecond)
+	}
+	return api.probeListening()
+}
+
+func (api *embeddedAPI) close() {
+	api.mu.Lock()
+	api.closed = true
+	listener := api.listener
+	server := api.server
+	api.wakeListener()
+	api.mu.Unlock()
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if server != nil {
+		_ = server.Close()
+	}
+	<-api.serveDone
+	api.transport.CloseIdleConnections()
 }
 
 func (api *embeddedAPI) request(w http.ResponseWriter, r *http.Request, target *url.URL) {
@@ -196,9 +347,19 @@ func WeQCloseEmbeddedAPI(node C.int) {
 	delete(embeddedAPIs.nodes, node)
 	embeddedAPIs.Unlock()
 	if api != nil {
-		_ = api.server.Close()
-		api.transport.CloseIdleConnections()
+		api.close()
 	}
+}
+
+//export WeQEnsureEmbeddedAPI
+func WeQEnsureEmbeddedAPI(node C.int) C.int {
+	embeddedAPIs.Lock()
+	api := embeddedAPIs.nodes[node]
+	embeddedAPIs.Unlock()
+	if api != nil && api.ensureListening() {
+		return 1
+	}
+	return 0
 }
 
 func weqGateway(id C.int) *webgateway.Gateway {
@@ -299,6 +460,14 @@ func WeQSetGatewayRelease(id C.int, release *C.char) {
 	if gateway := weqGateway(id); gateway != nil {
 		gateway.SetUpstreamRelease(C.GoString(release))
 	}
+}
+
+//export WeQEnsureGateway
+func WeQEnsureGateway(id C.int) C.int {
+	if gateway := weqGateway(id); gateway != nil && gateway.EnsureListening() {
+		return 1
+	}
+	return 0
 }
 
 //export WeQStoreGatewayImage

@@ -120,6 +120,7 @@ final class RemoteModel: ObservableObject {
         healthMonitorID = id
         health.resume()
         scheduleConnectionWarning()
+        if webReady { await network.ensureLocalServices() }
         if webReady { requestConnectionCheck(immediately: true) }
         defer {
             if healthMonitorID == id {
@@ -550,8 +551,13 @@ final class RemoteModel: ObservableObject {
         }
         session.onConnectionFailure = { [weak self, weak session] in
             guard let self, self.webSession === session, self.webReady else { return }
+            self.foregroundPending = true
             self.connectionFailed()
-            self.requestConnectionCheck()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.network.ensureLocalServices()
+                self.requestConnectionCheck()
+            }
         }
         session.onLoading = { [weak self, weak session] in
             guard let self, self.webSession === session else { return }
@@ -942,6 +948,7 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
+            if !testMode { await network.ensureLocalServices() }
             let selection: RemoteSelection = try await withRemoteTimeout(timeout, discard: { (selection: RemoteSelection) in
                 if selection.api.session !== api.session { selection.api.session.invalidateAndCancel() }
             }) { [self] in

@@ -18,11 +18,15 @@ import (
 type Gateway struct {
 	server              *http.Server
 	listener            net.Listener
+	addr                string
 	origin              string
 	secret              string
 	token               string
 	mu                  sync.Mutex
 	connections         map[net.Conn]struct{}
+	serving             bool
+	wake                chan struct{}
+	serveDone           chan struct{}
 	images              map[string]*localImage
 	imageReads          int
 	closed              bool
@@ -57,26 +61,160 @@ func Open(token, secret string) (*Gateway, error) {
 	if err != nil {
 		return nil, errors.New("网页本地端口不可用，请稍后重新连接")
 	}
-	g := &Gateway{listener: listener, origin: "http://" + listener.Addr().String(), secret: secret,
-		token: token, connections: make(map[net.Conn]struct{}), releases: releaseDirectory(token),
-		releaseChanged: make(chan struct{})}
+	addr := listener.Addr().String()
+	g := &Gateway{
+		listener:       listener,
+		addr:           addr,
+		origin:         "http://" + addr,
+		secret:         secret,
+		token:          token,
+		connections:    make(map[net.Conn]struct{}),
+		serving:        true,
+		wake:           make(chan struct{}, 1),
+		serveDone:      make(chan struct{}),
+		releases:       releaseDirectory(token),
+		releaseChanged: make(chan struct{}),
+	}
 	g.cache = newDataCache(g.releases)
 	version := readRelease(g.releases)
 	g.currentRelease.Store(version)
 	g.activeRelease.Store(version)
-	g.server = &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
+	g.server = g.newServer()
+	go g.runServer(listener, g.server)
+	return g, nil
+}
+
+func (g *Gateway) newServer() *http.Server {
+	return &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
 		ConnState: func(conn net.Conn, state http.ConnState) {
 			g.mu.Lock()
 			defer g.mu.Unlock()
-			if state == http.StateNew {
+			if state == http.StateNew && !g.closed {
 				g.connections[conn] = struct{}{}
 			}
 			if state == http.StateClosed {
 				delete(g.connections, conn)
 			}
-		}, Handler: http.HandlerFunc(g.serve)}
-	go func() { _ = g.server.Serve(listener) }()
-	return g, nil
+		},
+		Handler: http.HandlerFunc(g.serve),
+	}
+}
+
+func (g *Gateway) wakeListener() {
+	select {
+	case g.wake <- struct{}{}:
+	default:
+	}
+}
+
+// iOS 后台挂起可能回收本地监听套接字，Serve 意外退出后需按原端口恢复监听以保住 WebView 来源。
+func (g *Gateway) runServer(listener net.Listener, server *http.Server) {
+	defer close(g.serveDone)
+	backoff := 20 * time.Millisecond
+	for {
+		if listener == nil {
+			reopened, err := net.Listen("tcp4", g.addr)
+			if err != nil {
+				g.mu.Lock()
+				closed := g.closed
+				g.mu.Unlock()
+				if closed {
+					return
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-g.wake:
+					timer.Stop()
+					backoff = 20 * time.Millisecond
+				case <-timer.C:
+					if backoff < time.Second {
+						backoff *= 2
+					}
+				}
+				continue
+			}
+			g.mu.Lock()
+			if g.closed {
+				g.mu.Unlock()
+				_ = reopened.Close()
+				return
+			}
+			server = g.newServer()
+			g.listener = reopened
+			g.server = server
+			g.serving = true
+			g.mu.Unlock()
+			listener = reopened
+			backoff = 20 * time.Millisecond
+		}
+		_ = server.Serve(listener)
+		_ = listener.Close()
+		g.mu.Lock()
+		if g.listener == listener {
+			g.listener = nil
+		}
+		if g.server == server {
+			g.server = nil
+		}
+		g.serving = false
+		closed := g.closed
+		g.mu.Unlock()
+		listener = nil
+		server = nil
+		if closed {
+			return
+		}
+	}
+}
+
+func (g *Gateway) probeListening() bool {
+	conn, err := net.DialTimeout("tcp4", g.addr, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// EnsureListening 核实本地监听套接字仍可接受连接，必要时驱逐已失效套接字并立即按原端口重绑。
+func (g *Gateway) EnsureListening() bool {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return false
+	}
+	g.mu.Unlock()
+	if g.probeListening() {
+		return true
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return false
+	}
+	staleListener := g.listener
+	g.mu.Unlock()
+	if staleListener != nil {
+		_ = staleListener.Close()
+	}
+	g.wakeListener()
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if g.probeListening() {
+			return true
+		}
+		g.mu.Lock()
+		closed := g.closed
+		g.mu.Unlock()
+		if closed {
+			return false
+		}
+		g.wakeListener()
+		time.Sleep(15 * time.Millisecond)
+	}
+	return g.probeListening()
 }
 
 func Credential(value string) bool {
@@ -99,9 +237,17 @@ func (g *Gateway) Close() {
 	for conn := range g.connections {
 		_ = conn.Close()
 	}
+	listener := g.listener
+	server := g.server
+	g.wakeListener()
 	g.mu.Unlock()
-	_ = g.listener.Close()
-	_ = g.server.Close()
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if server != nil {
+		_ = server.Close()
+	}
+	<-g.serveDone
 }
 
 func (g *Gateway) detachLocked() {
@@ -156,6 +302,9 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 	}
 	if base != nil && base == g.base && g.target != nil && target.String() == g.target.String() {
 		g.setUpstreamRelease(version, false)
+		if !g.serving {
+			g.wakeListener()
+		}
 		return
 	}
 	g.detachLocked()
@@ -203,12 +352,18 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 	g.proxy = proxy
 	g.target = target
 	g.setUpstreamRelease(version, true)
+	if !g.serving {
+		g.wakeListener()
+	}
 }
 
 func (g *Gateway) SetUpstreamRelease(version string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.setUpstreamRelease(version, false)
+	if !g.serving {
+		g.wakeListener()
+	}
 }
 
 // 使用现有鉴权响应得知正式构建号；同一构建无需请求网页。
@@ -231,7 +386,7 @@ func (g *Gateway) secure(header http.Header) {
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 	cookie, err := r.Cookie("weq_remote_local")
-	if r.Host != g.listener.Addr().String() || err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(g.secret)) != 1 || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != g.origin) {
+	if r.Host != g.addr || err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(g.secret)) != 1 || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != g.origin) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
