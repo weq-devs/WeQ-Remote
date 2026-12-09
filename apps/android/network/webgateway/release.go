@@ -387,7 +387,7 @@ func (g *Gateway) refreshRelease(target *url.URL, transport *http.Transport, cod
 	if !manual && expected != "" && version != expected {
 		return false
 	}
-	if !manual && previous == "" && manifest.WaitForWorkspace && !g.workspaceSeen.Load() {
+	if !manual && manifest.WaitForWorkspace && !g.workspaceSeen.Load() {
 		g.waitingWorkspace = true
 		return false
 	}

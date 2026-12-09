@@ -638,6 +638,67 @@ func TestFirstOfflineReleaseWaitsForWorkspace(t *testing.T) {
 	}
 }
 
+func TestWaitForWorkspaceAlsoDefersOfflineDownloadWhenPreviousReleaseExists(t *testing.T) {
+	dir := t.TempDir()
+	if err := SetWebCacheDirectory(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ClearWebCache()
+		sharedWebAssets.Lock()
+		sharedWebAssets.directory = ""
+		sharedWebAssets.Unlock()
+	})
+	token, secret := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	prev := strings.Repeat("1", 64)
+	relDir := releaseDirectoryAt(dir, token)
+	if err := os.MkdirAll(filepath.Join(relDir, prev), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "current"), []byte(prev), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, prev, "index.html"), []byte("<html>old</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const asset = "/assets/dev-Abcd1234.js"
+	var codeRequests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><head>%s<meta name="weq-offline-bundle" content='{"version":1,"waitForWorkspace":true,"resources":[{"path":"%s"}]}'></head></html>`, offlineMarker, asset)
+		case asset, "/startup-theme.js":
+			w.Header().Set("Content-Type", "text/javascript")
+			codeRequests.Add(1)
+			fmt.Fprintln(w, "/* dev code */")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	gateway, err := Open(token, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	target, _ := url.Parse(upstream.URL)
+	gateway.AttachStartup(target, &http.Transport{}, "")
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		gateway.releaseMu.Lock()
+		waiting := gateway.waitingWorkspace
+		gateway.releaseMu.Unlock()
+		if waiting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := codeRequests.Load(); n != 0 {
+		t.Fatalf("downloaded %d offline dev chunks before workspace was seen", n)
+	}
+}
+
 func TestOfflineReleaseAllowsMissingOptionalThemeAndNestedFontAssets(t *testing.T) {
 	if err := SetWebCacheDirectory(t.TempDir()); err != nil {
 		t.Fatal(err)
